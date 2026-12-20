@@ -1,0 +1,234 @@
+diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
+index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a7e7bfed2 100644
+--- a/crates/engine/src/cmd/drawing_view.rs
++++ b/crates/engine/src/cmd/drawing_view.rs
+@@ -2717,17 +2717,23 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
+ /// projectors square to the cut. Its cutting line, `line` on the parent's plane, counts as the
+ /// parent's paper: a line drawn past the parent towards the section (a half line's last part, an
+ /// offset line's steps) is kept clear of as the parent is.
+-fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide, line: &[Vec2]) -> Result<Vec2> {
+-    let mut sessions = ViewSessions::new(s);
+-    let parent_on = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?;
+-    let ours = crate::drawing_view::on_sheet_from(&mut sessions, staged, id, SECTION)?.boundary;
++fn section_beside(
++    sessions: &mut ViewSessions,
++    staged: &Drawing,
++    parent: u64,
++    id: u64,
++    side: ProjectedSide,
++    line: &[Vec2],
++    ours: Aabb2,
++) -> Result<Vec2> {
++    let parent_on = crate::drawing_view::on_sheet_from(sessions, staged, parent, SECTION)?;
+     let parent_centre = staged.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+     let resolved = staged.resolve_view(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+     let map = crate::drawing_view::view_frame(&resolved, &parent_on.extents.model, parent_centre, SECTION)?.paper_map();
+     let mut theirs = parent_on.boundary;
+     line.iter().for_each(|point| theirs.add(map.apply(*point)));
+     let default = beside_centre(Beside::Side(side), theirs, ours, parent_centre);
+-    let (others, room) = others_on_sheet(&mut sessions, staged, id, SECTION)?;
++    let (others, room) = others_on_sheet(sessions, staged, id, SECTION)?;
+     let staged_centre = staged.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
+     let at_default = shifted(ours, default - staged_centre);
+     Ok(default + default_view_shift(at_default, theirs, &others, &room, side_unit(side)).unwrap_or(Vec2::ZERO))
+@@ -2998,22 +3004,49 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
+     let mut staged = Drawing::clone(&record);
+     staged.add_views([Arc::new(view.clone())]);
+     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
+-    let resolved = staged.resolve_view(id).map_err(|e| bad(SECTION, e.to_string()))?;
+-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::cuts_nothing(s, &staged, id)) {
++    let resolved = crate::drawing_view::drawn_view(s, &staged, id).map_err(|e| bad(SECTION, e.to_string()))?;
++    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved) {
+         return Err(bad(SECTION, why));
+     }
++
++    // A new place only moves the paper origin. Measure once for the contact check, the default
++    // place and the reply. Leave a failed or partial cut to the usual retries.
++    let mut sessions = ViewSessions::new(s);
++    let mut section = None;
++    let retain =
++        sessions.choice(&resolved).is_placed() && s.pending_moves.is_empty() && staged.updates == solidcraft_doc::drawing::Updates::Automatic;
++    let shown = crate::drawing_view::shown_by(&mut sessions, &resolved);
++    let measured = crate::drawing_view::measured_with_section(&shown, &resolved, retain.then_some(&mut section));
++    if let Some(why) = crate::drawing_view::cut_miss_reason(&measured) {
++        return Err(bad(SECTION, why));
++    }
++    let bounds = measured
++        .ok()
++        .filter(|(set, _)| set.uncut.is_none())
++        .map(|(set, extents)| (extents, crate::drawing_view::drawn_box(&mut sessions, &resolved, &set, &extents)));
+     if request.place.is_none() {
+         // Staged on its parent's centre to measure it, then moved along the free axis of the side a
+         // projected view looking its way takes, as `projected` places one, unless another view is
+         // there or it leaves the sheet.
+-        let centre = section_beside(s, &staged, parent, id, side, &points)?;
++        let ours = match bounds {
++            Some(bounds) => crate::drawing_view::placed(&resolved, Ok(bounds), parent_centre, SECTION)?,
++            None => crate::drawing_view::on_sheet_from(&mut sessions, &staged, id, SECTION)?,
++        };
++        let centre = section_beside(&mut sessions, &staged, parent, id, side, &points, ours.boundary)?;
+         view.place = ViewPlace::At([centre.x, centre.y]);
+     }
+     s.edit_drawing(SECTION, |d| {
+         d.add_views([Arc::new(view)]);
+         d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))
+     })?;
+-    created(s, SECTION, id, false)
++    let Some(bounds) = bounds else { return created(s, SECTION, id, false) };
++    let centre = s.drawing(SECTION)?.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
++    let placed = crate::drawing_view::placed(&resolved, Ok(bounds), centre, SECTION)?;
++    let reply = created_at(s, SECTION, id, false, placed)?;
++    if let (Some(cut), Some(section)) = (&resolved.cut, section) {
++        crate::drawing_scene::keep_new_section(s, staged.id, id, cut, section);
++    }
++    Ok(reply)
+ }
+ 
+ /// The reply for view `id`, just made by `cmd`: its sheet, its scale (`fitted` when worked out),
+diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
+index b104113f19dee383dcc0ff9719895ddf294581df..85028015dd93d005be9bd3e457fbdc185102c721 100644
+--- a/crates/engine/src/drawing_scene.rs
++++ b/crates/engine/src/drawing_scene.rs
+@@ -5421,12 +5421,31 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
+ /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
+ /// here, so each says the same of a view.
+ fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
++    s.drawing_scenes.select_drawing(d.id);
++    keep_what_shows_the_same(s, on, state);
++}
++
++impl Cache {
++    fn select_drawing(&mut self, drawing: u64) {
++        if self.drawing != Some(drawing) {
++            self.take_kept(drawing);
++            self.drawing = Some(drawing);
++        }
++    }
++}
++
++/// Lend the new view's cut to its first draw. The ordinary section cache checks the line, source
++/// state and visible bodies again. No paper lines or view status have been computed yet.
++pub(crate) fn keep_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+     let cache = &mut s.drawing_scenes;
+-    if cache.drawing != Some(d.id) {
+-        cache.take_kept(d.id);
+-        cache.drawing = Some(d.id);
++    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) || solidcraft_kernel::watch::cancelled() {
++        return;
+     }
+-    keep_what_shows_the_same(s, on, state);
++    cache.select_drawing(drawing);
++    let mut section = cache.section_prepared.take(id, cut);
++    section.measured = Some(measured);
++    cache.section_prepared.keep(id, section);
++    cache.keep_within(SHEET_KEPT_BYTES);
+ }
+ 
+ /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
+diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..9567e08c9d076b13de2a572fa491edd37cb54ca9 100644
+--- a/crates/engine/src/drawing_scene_tests.rs
++++ b/crates/engine/src/drawing_scene_tests.rs
+@@ -4903,6 +4903,66 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+     ids::decode(made["view"].as_str().unwrap()).unwrap()
+ }
+ 
++/// Making and first drawing a section takes just one pass over the cut bodies, whether the
++/// command chooses the place or the caller supplies one. The paper result matches a fresh build.
++#[test]
++fn a_new_sections_cut_reaches_its_first_drawing() {
++    use crate::drawing_view::SECTION_RUNS;
++    for (kind, points, explicit) in [
++        ("full", json!([[10, -10], [10, 30]]), false),
++        ("half", json!([[-10, 10], [50, 10], [50, 70]]), true),
++        ("offset", json!([[30, -10], [30, 10], [70, 10], [70, 30]]), false),
++    ] {
++        let (mut s, sheet, [front, _]) = front_and_top();
++        let line = json!({"kind": kind, "points": points, "arrows": "right"});
++        let mut request = json!({"parent": ids::encode(front), "line": line});
++        if explicit {
++            request["place"] = json!({"at": [260.0, 100.0]});
++        }
++        SECTION_RUNS.set(0);
++        let made = run(&mut s, "drawing.view.section", request);
++        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
++        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: contact, placement and reply");
++        let d = s.drawing("test").unwrap().clone();
++        if explicit {
++            settled(&mut s, sheet);
++        }
++        let hot = as_shown(&mut s, &d, sheet).unwrap();
++        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: the first drawing");
++        let b = crate::drawing_view::on_sheet(&s, &d, section, "test").unwrap().boundary;
++        assert_eq!(made["boundary_mm"], json!({"min": [b.min.x, b.min.y], "max": [b.max.x, b.max.y]}));
++        assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
++    }
++}
++
++#[test]
++fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
++    use crate::drawing_view::SECTION_RUNS;
++    let (mut s, sheet, [front, _]) = front_and_top();
++    let section = add_full_section(&mut s, front, 10.0);
++    let line = json!({"kind": "full", "points": [[-10, 10], [110, 10]], "arrows": "right"});
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
++    let d = s.drawing("test").unwrap().clone();
++    SECTION_RUNS.set(0);
++    let hot = as_shown(&mut s, &d, sheet).unwrap();
++    assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
++    assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
++}
++
++#[test]
++fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
++    let (mut s, _, [front, _]) = front_and_top();
++    let before = s.drawing("test").unwrap().clone();
++    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
++    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
++    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
++    progress.cancel();
++    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
++    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
++    assert_eq!(s.drawing("test").unwrap(), &before);
++    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
++}
++
+ /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
+ /// the section drawn longest ago first and of the design's own store last, of each kind in turn
+ /// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.
+diff --git a/crates/engine/src/drawing_view.rs b/crates/engine/src/drawing_view.rs
+index ca20855fada839b1a899edd9e680b110db650e27..14ba4ee0ba8eb18c9e3d089ee4e99481522fb8e3 100644
+--- a/crates/engine/src/drawing_view.rs
++++ b/crates/engine/src/drawing_view.rs
+@@ -906,7 +906,12 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
+ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
+     let view = drawn_view(s, drawing, id).ok()?;
+     let shown = shown_by(&mut ViewSessions::new(s), &view);
+-    let misses = match measured(&shown, &view) {
++    cut_miss_reason(&measured(&shown, &view))
++}
++
++/// Check a staged section without intersecting its bodies again for placement.
++pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
++    let misses = match measured {
+         Err(Unmeasured::CutAway) => true,
+         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+         Err(_) => false,
+@@ -1084,9 +1089,17 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
+     sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
+ }
+ 
++// Count whole section passes on the calling thread, including those that find warm body caches.
++#[cfg(test)]
++thread_local! {
++    pub(crate) static SECTION_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
+ /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
+ /// cutting it again; with what each body's cut came to now, for the next.
+ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
++    #[cfg(test)]
++    SECTION_RUNS.set(SECTION_RUNS.get() + 1);
+     let offset = cut.line.kind().cuts_by_region();
+     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
+     let mut state = ModelState::clone(&set.state);

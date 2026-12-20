@@ -1,0 +1,1730 @@
+diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
+index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a7e7bfed2 100644
+--- a/crates/engine/src/cmd/drawing_view.rs
++++ b/crates/engine/src/cmd/drawing_view.rs
+@@ -2717,17 +2717,23 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
+ /// projectors square to the cut. Its cutting line, `line` on the parent's plane, counts as the
+ /// parent's paper: a line drawn past the parent towards the section (a half line's last part, an
+ /// offset line's steps) is kept clear of as the parent is.
+-fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide, line: &[Vec2]) -> Result<Vec2> {
+-    let mut sessions = ViewSessions::new(s);
+-    let parent_on = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?;
+-    let ours = crate::drawing_view::on_sheet_from(&mut sessions, staged, id, SECTION)?.boundary;
++fn section_beside(
++    sessions: &mut ViewSessions,
++    staged: &Drawing,
++    parent: u64,
++    id: u64,
++    side: ProjectedSide,
++    line: &[Vec2],
++    ours: Aabb2,
++) -> Result<Vec2> {
++    let parent_on = crate::drawing_view::on_sheet_from(sessions, staged, parent, SECTION)?;
+     let parent_centre = staged.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+     let resolved = staged.resolve_view(parent).map_err(|e| bad(SECTION, e.to_string()))?;
+     let map = crate::drawing_view::view_frame(&resolved, &parent_on.extents.model, parent_centre, SECTION)?.paper_map();
+     let mut theirs = parent_on.boundary;
+     line.iter().for_each(|point| theirs.add(map.apply(*point)));
+     let default = beside_centre(Beside::Side(side), theirs, ours, parent_centre);
+-    let (others, room) = others_on_sheet(&mut sessions, staged, id, SECTION)?;
++    let (others, room) = others_on_sheet(sessions, staged, id, SECTION)?;
+     let staged_centre = staged.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
+     let at_default = shifted(ours, default - staged_centre);
+     Ok(default + default_view_shift(at_default, theirs, &others, &room, side_unit(side)).unwrap_or(Vec2::ZERO))
+@@ -2998,22 +3004,49 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
+     let mut staged = Drawing::clone(&record);
+     staged.add_views([Arc::new(view.clone())]);
+     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
+-    let resolved = staged.resolve_view(id).map_err(|e| bad(SECTION, e.to_string()))?;
+-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::cuts_nothing(s, &staged, id)) {
++    let resolved = crate::drawing_view::drawn_view(s, &staged, id).map_err(|e| bad(SECTION, e.to_string()))?;
++    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved) {
+         return Err(bad(SECTION, why));
+     }
++
++    // A new place only moves the paper origin. Measure once for the contact check, the default
++    // place and the reply. Leave a failed or partial cut to the usual retries.
++    let mut sessions = ViewSessions::new(s);
++    let mut section = None;
++    let retain =
++        sessions.choice(&resolved).is_placed() && s.pending_moves.is_empty() && staged.updates == solidcraft_doc::drawing::Updates::Automatic;
++    let shown = crate::drawing_view::shown_by(&mut sessions, &resolved);
++    let measured = crate::drawing_view::measured_with_section(&shown, &resolved, retain.then_some(&mut section));
++    if let Some(why) = crate::drawing_view::cut_miss_reason(&measured) {
++        return Err(bad(SECTION, why));
++    }
++    let bounds = measured
++        .ok()
++        .filter(|(set, _)| set.uncut.is_none())
++        .map(|(set, extents)| (extents, crate::drawing_view::drawn_box(&mut sessions, &resolved, &set, &extents)));
+     if request.place.is_none() {
+         // Staged on its parent's centre to measure it, then moved along the free axis of the side a
+         // projected view looking its way takes, as `projected` places one, unless another view is
+         // there or it leaves the sheet.
+-        let centre = section_beside(s, &staged, parent, id, side, &points)?;
++        let ours = match bounds {
++            Some(bounds) => crate::drawing_view::placed(&resolved, Ok(bounds), parent_centre, SECTION)?,
++            None => crate::drawing_view::on_sheet_from(&mut sessions, &staged, id, SECTION)?,
++        };
++        let centre = section_beside(&mut sessions, &staged, parent, id, side, &points, ours.boundary)?;
+         view.place = ViewPlace::At([centre.x, centre.y]);
+     }
+     s.edit_drawing(SECTION, |d| {
+         d.add_views([Arc::new(view)]);
+         d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))
+     })?;
+-    created(s, SECTION, id, false)
++    let Some(bounds) = bounds else { return created(s, SECTION, id, false) };
++    let centre = s.drawing(SECTION)?.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
++    let placed = crate::drawing_view::placed(&resolved, Ok(bounds), centre, SECTION)?;
++    let reply = created_at(s, SECTION, id, false, placed)?;
++    if let (Some(cut), Some(section)) = (&resolved.cut, section) {
++        crate::drawing_scene::keep_new_section(s, staged.id, id, cut, section);
++    }
++    Ok(reply)
+ }
+ 
+ /// The reply for view `id`, just made by `cmd`: its sheet, its scale (`fitted` when worked out),
+diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
+index b104113f19dee383dcc0ff9719895ddf294581df..96a463c60662895feef0fd9a1dc7f5af40bc7617 100644
+--- a/crates/engine/src/drawing_scene.rs
++++ b/crates/engine/src/drawing_scene.rs
+@@ -663,8 +663,7 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
+     // The group is centred on the view, as it was drawn.
+     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
+     // model source compete for a model pick, even when a decoration is painted over that edge.
+-    let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
+-    let Some((at, distance_mm)) = nearest_indexed_stroke(pickable, point_mm - centre, band_mm) else { return Ok(None) };
++    let Some((at, distance_mm)) = owners.nearest(&group.items, point_mm - centre, band_mm) else { return Ok(None) };
+     let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
+     else {
+         return Ok(None);
+@@ -1475,6 +1474,69 @@ impl Drawn {
+ struct Owners {
+     bodies: Vec<Shown>,
+     items: Vec<Option<(usize, Source)>>,
++    /// Built on the first pick, in view-local millimetres. A move keeps this group and its
++    /// owners together. Drawing new lines replaces both, including this index.
++    picks: std::sync::OnceLock<Option<solidcraft_geom::Bvh>>,
++}
++
++impl Owners {
++    /// The tree only rules out runs of strokes. Measure the remaining pieces exactly as in a
++    /// scan, resolving ties by paint order even when the tree visits a later run first.
++    fn nearest(&self, items: &[Item], point: Vec2, band: f64) -> Option<(usize, f64)> {
++        let mut best: Option<(usize, f64)> = None;
++        self.pick_runs(items, point, band, |first, count| {
++            let Some(rest) = items.get(first..) else { return };
++            let pickable = rest.iter().take(count).enumerate().filter_map(|(i, item)| {
++                let at = first + i;
++                self.items.get(at)?.as_ref().map(|_| (at, item))
++            });
++            if let Some((at, d)) = nearest_indexed_stroke(pickable, point, band)
++                && best.is_none_or(|(before, near)| d < near || (d == near && at > before))
++            {
++                best = Some((at, d));
++            }
++        });
++        best
++    }
++
++    /// Visit candidate runs by start and length. Keep small views on the scan and bound the
++    /// index to 32K boxes per picked view, grouping consecutive items on very large drawings.
++    fn pick_runs(&self, items: &[Item], point: Vec2, band: f64, mut visit: impl FnMut(usize, usize)) {
++        if items.len() < 256 {
++            return visit(0, items.len());
++        }
++        let run = items.len().div_ceil(32_768);
++        let Some(tree) = self.picks.get_or_init(|| self.pick_tree(items, run)) else {
++            return visit(0, items.len());
++        };
++        // Grow the boxes, as the scan does, so the inclusive test rounds the same way. The
++        // zoom-dependent pick band is never baked into the index.
++        let p = point.extend(0.0);
++        tree.visit(|bounds| bounds.inflated(band).contains(p), |i| visit(i as usize * run, run));
++    }
++
++    /// Empty runs have no model lines. If any bounds or allocation fail, keep using the scan.
++    fn pick_tree(&self, items: &[Item], run: usize) -> Option<solidcraft_geom::Bvh> {
++        use solidcraft_geom::{Aabb3, Bvh};
++        let mut boxes = Vec::new();
++        boxes.try_reserve_exact(items.len().div_ceil(run)).ok()?;
++        for (chunk, owners) in items.chunks(run).zip(self.items.chunks(run)) {
++            let mut bounds = Aabb3::EMPTY;
++            for (item, owner) in chunk.iter().zip(owners) {
++                let (Item::Stroke { path, .. }, Some(_)) = (item, owner) else { continue };
++                for seg in path {
++                    let b = seg.bounds();
++                    if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
++                        return None;
++                    }
++                    bounds.add(b.min.extend(0.0));
++                    bounds.add(b.max.extend(0.0));
++                }
++            }
++            boxes.push(bounds);
++        }
++        Bvh::try_new(&boxes).ok()
++    }
+ }
+ 
+ /// A dimension's lines for a sheet scene, centred on its view, and how it read; or a note's or a
+@@ -1836,7 +1898,7 @@ fn draw(
+             if group.records() > MAX_RECORDS {
+                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
+             }
+-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
++            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, picks: Default::default() }));
+             Drawn {
+                 group: Some(Arc::new(group)),
+                 status: Status::Drawn,
+@@ -5421,12 +5483,31 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
+ /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
+ /// here, so each says the same of a view.
+ fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
++    s.drawing_scenes.select_drawing(d.id);
++    keep_what_shows_the_same(s, on, state);
++}
++
++impl Cache {
++    fn select_drawing(&mut self, drawing: u64) {
++        if self.drawing != Some(drawing) {
++            self.take_kept(drawing);
++            self.drawing = Some(drawing);
++        }
++    }
++}
++
++/// Lend the new view's cut to its first draw. The ordinary section cache checks the line, source
++/// state and visible bodies again. No paper lines or view status have been computed yet.
++pub(crate) fn keep_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+     let cache = &mut s.drawing_scenes;
+-    if cache.drawing != Some(d.id) {
+-        cache.take_kept(d.id);
+-        cache.drawing = Some(d.id);
++    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) || solidcraft_kernel::watch::cancelled() {
++        return;
+     }
+-    keep_what_shows_the_same(s, on, state);
++    cache.select_drawing(drawing);
++    let mut section = cache.section_prepared.take(id, cut);
++    section.measured = Some(measured);
++    cache.section_prepared.keep(id, section);
++    cache.keep_within(SHEET_KEPT_BYTES);
+ }
+ 
+ /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
+diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..d4e83102d6863674628d270e25f785bb27e6e829 100644
+--- a/crates/engine/src/drawing_scene_tests.rs
++++ b/crates/engine/src/drawing_scene_tests.rs
+@@ -1140,6 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
+     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
+     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+     let owners = Owners {
++        picks: Default::default(),
+         bodies: vec![shown],
+         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+     };
+@@ -4483,6 +4484,89 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
+     assert_eq!(near(f64::NAN, 0.0, 1.0), None);
+ }
+ 
++/// The left of two equally close lines is painted last. A decoration on the pointer has no
++/// model owner. Changing the pick band, or moving to a curved or multi-piece stroke, reuses
++/// the same index and must give exactly the result of the original scan.
++#[test]
++fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
++    let stroke = |path| Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None };
++    let vertical = |x| stroke(vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }]);
++    let mut items: Vec<_> = (0..1024).map(|i| vertical(f64::from(1023 - 2 * i))).collect();
++    items.push(vertical(0.0));
++    items.push(stroke(vec![Seg2::Arc { center: Vec2::new(0.0, 20.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }]));
++    items.push(stroke(vec![
++        Seg2::Line { a: Vec2::new(-5.0, 30.0), b: Vec2::new(0.0, 35.0) },
++        Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(5.0, 30.0) },
++    ]));
++    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
++    sources[1024] = None;
++    let owners = Owners { bodies: Vec::new(), items: sources, picks: Default::default() };
++    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((512, 1.0)));
++    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0_f64.next_down()), None);
++    let mut candidates = 0;
++    owners.pick_runs(&items, Vec2::ZERO, 1.0, |_, count| candidates += count);
++    assert!(candidates < 64, "a local pick visited {candidates} of {} strokes", items.len());
++    for i in -32..=32 {
++        let x = f64::from(i) * 0.25;
++        for y in [0.0, 2.25, 15.0, 20.0, 32.5] {
++            let p = Vec2::new(x, y);
++            for band in [0.0, 0.25, 1.0, 5.0] {
++                let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
++                assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
++            }
++        }
++    }
++}
++
++#[test]
++fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
++    let stroke =
++        |x| Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }], closed: false, width_mm: 0.5, pattern: None };
++    let mut items = vec![Item::Stroke { path: Vec::new(), closed: false, width_mm: 0.5, pattern: None }; 32_769];
++    let mut sources = vec![None; items.len()];
++    // The first two strokes share one box. Only the second can be picked.
++    items[0] = stroke(0.0);
++    items[1] = stroke(1.0);
++    items[32_768] = stroke(-1.0);
++    sources[1] = Some((0, Source::Edge { edge: 0, tangent: false }));
++    sources[32_768] = Some((0, Source::Edge { edge: 1, tangent: false }));
++    let owners = Owners { bodies: Vec::new(), items: sources, picks: Default::default() };
++    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((32_768, 1.0)));
++    assert_eq!(owners.nearest(&items, Vec2::ZERO, 0.1), None);
++    assert_eq!(owners.nearest(&items, Vec2::new(1.0, 0.0), 0.0), Some((1, 0.0)));
++}
++
++/// A hover and a click share the index of what the view shows. A move changes only the
++/// centre, but redrawing at another scale must retire the old boxes.
++#[test]
++fn indexed_line_picks_follow_a_move_and_a_redraw() {
++    let (mut s, sheet, [front, _]) = front_and_top();
++    settled(&mut s, sheet);
++    // Repeat the block's strokes in place to exercise the indexed path on a small model.
++    let drawn = &mut s.drawing_scenes.views.get_mut(&front).unwrap().drawn;
++    let group = Arc::make_mut(drawn.group.as_mut().unwrap());
++    let old = drawn.owners.as_ref().unwrap();
++    let mut items = old.items.clone();
++    for _ in 0..8 {
++        group.items.extend_from_within(..);
++        items.extend_from_within(..);
++    }
++    let owners = Arc::new(Owners { bodies: old.bodies.clone(), items, picks: Default::default() });
++    drawn.owners = Some(owners.clone());
++    let right = Vec2::new(175.0, 150.0);
++    let hover = line_shown_at(&mut s, sheet, right, 0.1).unwrap().unwrap();
++    assert!(owners.picks.get().is_some_and(Option::is_some));
++    assert_eq!(line_at(&mut s, sheet, right, 0.1).unwrap(), Some(hover.clone()));
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [160.0, 150.0]}}}));
++    assert_eq!(line_shown_at(&mut s, sheet, right, 0.1).unwrap(), None);
++    let moved = line_shown_at(&mut s, sheet, Vec2::new(185.0, 150.0), 0.1).unwrap().unwrap();
++    assert_eq!(moved.source, hover.source);
++    assert!(Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
++    assert!(line_at(&mut s, sheet, Vec2::new(172.5, 150.0), 0.1).unwrap().is_some());
++    assert!(!Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
++}
++
+ fn line_under(s: &mut Session, sheet: u64, point: [f64; 2], band: f64) -> Value {
+     let reply = run(s, "drawing.scene.line", json!({"sheet": ids::encode(sheet), "point_mm": point, "band_mm": band}));
+     let schema = output_schema_for::<crate::schema::drawing_scene::SheetLineResult>();
+@@ -4903,6 +4987,66 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+     ids::decode(made["view"].as_str().unwrap()).unwrap()
+ }
+ 
++/// Making and first drawing a section takes just one pass over the cut bodies, whether the
++/// command chooses the place or the caller supplies one. The paper result matches a fresh build.
++#[test]
++fn a_new_sections_cut_reaches_its_first_drawing() {
++    use crate::drawing_view::SECTION_RUNS;
++    for (kind, points, explicit) in [
++        ("full", json!([[10, -10], [10, 30]]), false),
++        ("half", json!([[-10, 10], [50, 10], [50, 70]]), true),
++        ("offset", json!([[30, -10], [30, 10], [70, 10], [70, 30]]), false),
++    ] {
++        let (mut s, sheet, [front, _]) = front_and_top();
++        let line = json!({"kind": kind, "points": points, "arrows": "right"});
++        let mut request = json!({"parent": ids::encode(front), "line": line});
++        if explicit {
++            request["place"] = json!({"at": [260.0, 100.0]});
++        }
++        SECTION_RUNS.set(0);
++        let made = run(&mut s, "drawing.view.section", request);
++        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
++        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: contact, placement and reply");
++        let d = s.drawing("test").unwrap().clone();
++        if explicit {
++            settled(&mut s, sheet);
++        }
++        let hot = as_shown(&mut s, &d, sheet).unwrap();
++        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: the first drawing");
++        let b = crate::drawing_view::on_sheet(&s, &d, section, "test").unwrap().boundary;
++        assert_eq!(made["boundary_mm"], json!({"min": [b.min.x, b.min.y], "max": [b.max.x, b.max.y]}));
++        assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
++    }
++}
++
++#[test]
++fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
++    use crate::drawing_view::SECTION_RUNS;
++    let (mut s, sheet, [front, _]) = front_and_top();
++    let section = add_full_section(&mut s, front, 10.0);
++    let line = json!({"kind": "full", "points": [[-10, 10], [110, 10]], "arrows": "right"});
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
++    let d = s.drawing("test").unwrap().clone();
++    SECTION_RUNS.set(0);
++    let hot = as_shown(&mut s, &d, sheet).unwrap();
++    assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
++    assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
++}
++
++#[test]
++fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
++    let (mut s, _, [front, _]) = front_and_top();
++    let before = s.drawing("test").unwrap().clone();
++    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
++    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
++    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
++    progress.cancel();
++    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
++    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
++    assert_eq!(s.drawing("test").unwrap(), &before);
++    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
++}
++
+ /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
+ /// the section drawn longest ago first and of the design's own store last, of each kind in turn
+ /// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.
+diff --git a/crates/engine/src/drawing_view.rs b/crates/engine/src/drawing_view.rs
+index ca20855fada839b1a899edd9e680b110db650e27..14ba4ee0ba8eb18c9e3d089ee4e99481522fb8e3 100644
+--- a/crates/engine/src/drawing_view.rs
++++ b/crates/engine/src/drawing_view.rs
+@@ -906,7 +906,12 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
+ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
+     let view = drawn_view(s, drawing, id).ok()?;
+     let shown = shown_by(&mut ViewSessions::new(s), &view);
+-    let misses = match measured(&shown, &view) {
++    cut_miss_reason(&measured(&shown, &view))
++}
++
++/// Check a staged section without intersecting its bodies again for placement.
++pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
++    let misses = match measured {
+         Err(Unmeasured::CutAway) => true,
+         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+         Err(_) => false,
+@@ -1084,9 +1089,17 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
+     sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
+ }
+ 
++// Count whole section passes on the calling thread, including those that find warm body caches.
++#[cfg(test)]
++thread_local! {
++    pub(crate) static SECTION_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
+ /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
+ /// cutting it again; with what each body's cut came to now, for the next.
+ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
++    #[cfg(test)]
++    SECTION_RUNS.set(SECTION_RUNS.get() + 1);
+     let offset = cut.line.kind().cuts_by_region();
+     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
+     let mut state = ModelState::clone(&set.state);
+diff --git a/crates/engine/src/drawing_view_exact.rs b/crates/engine/src/drawing_view_exact.rs
+index 48eb565f2aa82162ef307dce34503a52aa48b0c2..8d634921d5562b2c0a9e96af5ea5616936a55065 100644
+--- a/crates/engine/src/drawing_view_exact.rs
++++ b/crates/engine/src/drawing_view_exact.rs
+@@ -114,6 +114,8 @@ pub struct PreparedBodies {
+     meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
+     /// The bodies' meshes, each kept on its own: a design change meshes only the bodies it changed.
+     body_meshes: KeptMeshes,
++    /// Model-only mesh views, oldest first. Like the index, these can go under sheet pressure.
++    projections: Vec<Projection>,
+     /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
+     /// for a scene again, at another scale or in another style, draws from it.
+     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
+@@ -123,7 +125,7 @@ pub struct PreparedBodies {
+ /// much ([`PreparedBodies::shrink`]): what is quickest to make again for the bytes it holds goes first.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum KeptKind {
+-    /// What finds the lines of the bodies' meshes: welding and sorting them again is quick.
++    /// The mesh index and any intervals a view kept for another style.
+     Index,
+     /// The bodies' meshes.
+     Meshes,
+@@ -159,9 +161,68 @@ struct FoundOf {
+ /// tangent edges drawn or not.
+ #[derive(Clone, PartialEq, Eq)]
+ pub(super) struct MeshesOf {
+-    pub bodies: Vec<usize>,
+-    pub chord: u64,
+-    pub tangent_edges: bool,
++    bodies: Arc<[MeshPlacement]>,
++    chord: u64,
++    tangent_edges: bool,
++}
++
++/// The same model can be drawn against another configuration's definitions, changing
++/// which placements share a mesh. The scene and its projected intervals must agree.
++#[derive(PartialEq, Eq)]
++struct MeshPlacement {
++    index: usize,
++    group: usize,
++    transform: [[u64; 4]; 4],
++}
++
++impl MeshesOf {
++    pub(super) fn new(shown: &ShownSet, placed: &[Placed<'_>], chord: f64, tangent_edges: bool) -> Self {
++        let bodies = shown
++            .bodies
++            .iter()
++            .zip(placed)
++            .map(|(body, p)| MeshPlacement { index: body.index, group: p.group, transform: p.transform.map(|row| row.map(f64::to_bits)) })
++            .collect();
++        Self { bodies, chord: chord.to_bits(), tangent_edges }
++    }
++}
++
++/// A mesh view is tied to one immutable model state. Its ordered bodies, sampling,
++/// orientation and all relative placements must match. Paper placement and the choice
++/// of which owners to draw take effect only after the merge.
++#[derive(PartialEq, Eq)]
++pub(super) struct ProjectionOf {
++    meshes: MeshesOf,
++    basis: [[u64; 3]; 3],
++}
++
++impl ProjectionOf {
++    pub(super) fn new(meshes: MeshesOf, basis: &cad_values::Plane) -> Self {
++        Self { meshes, basis: [basis.origin, basis.x, basis.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)) }
++    }
++}
++
++/// What the sheet still needs once the meshes and their index have gone.
++pub(super) struct Sources {
++    pub tangent: Vec<Vec<bool>>,
++    pub shared_meshes: usize,
++    pub triangles: usize,
++}
++
++pub(super) struct Projection {
++    pub of: ProjectionOf,
++    pub intervals: mesh_lines::Intervals,
++    pub sources: Arc<Sources>,
++}
++
++impl Projection {
++    fn bytes(&self) -> usize {
++        let tangent = &self.sources.tangent;
++        let rows = tangent.capacity().saturating_mul(size_of::<Vec<bool>>());
++        let bodies = std::mem::size_of_val(&*self.of.meshes.bodies).saturating_add(2 * size_of::<usize>());
++        let sources = size_of::<Sources>() + 2 * size_of::<usize>();
++        tangent.iter().map(Vec::capacity).chain([rows, bodies, sources, self.intervals.bytes()]).fold(0, usize::saturating_add)
++    }
+ }
+ 
+ impl PreparedBodies {
+@@ -174,10 +235,42 @@ impl PreparedBodies {
+     pub(crate) const KEPT_BYTES: usize = 256 << 20;
+ 
+     /// Whether these are, or can now become, the bodies of `state`.
+-    fn serves(&mut self, state: &Arc<ModelState>) -> bool {
++    pub(super) fn serves(&mut self, state: &Arc<ModelState>) -> bool {
+         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+     }
+ 
++    pub(super) fn projection(&self, of: &ProjectionOf) -> Option<&Projection> {
++        self.projections.iter().find(|view| view.of == *of)
++    }
++
++    /// At most four views together, also charged to the sheet's overall limit.
++    pub(super) fn keep_projection(&mut self, view: Projection) {
++        const MAX_VIEWS: usize = 4;
++        const MAX_BYTES: usize = 64 << 20;
++        if view.bytes().saturating_add(MAX_VIEWS * size_of::<Projection>()) > MAX_BYTES {
++            return;
++        }
++        if self.projections.len() == MAX_VIEWS {
++            self.projections.remove(0);
++        }
++        self.projections.push(view);
++        self.trim_projections(MAX_BYTES);
++    }
++
++    fn projection_bytes(&self) -> usize {
++        let slots = self.projections.capacity().saturating_mul(size_of::<Projection>());
++        self.projections.iter().map(Projection::bytes).fold(slots, usize::saturating_add)
++    }
++
++    fn trim_projections(&mut self, most: usize) {
++        while !self.projections.is_empty() && self.projection_bytes() > most {
++            self.projections.remove(0);
++        }
++        if self.projections.is_empty() {
++            self.projections = Vec::new();
++        }
++    }
++
+     /// The meshes `of` asks for and what finds their lines, as `make` makes them from the bodies'
+     /// meshes kept so far: the last view's when it asked for the same ones of `state`, and kept for
+     /// the next view. The meshing is the same for every view of one scale, and on freeform bodies it
+@@ -239,7 +332,7 @@ impl PreparedBodies {
+     /// The heap what is kept of `kind` holds once these rest.
+     pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+         match kind {
+-            KeptKind::Index => self.body_meshes.index.bytes(),
++            KeptKind::Index => self.body_meshes.index.bytes().saturating_add(self.projection_bytes()),
+             KeptKind::Meshes => self.body_meshes.bytes(),
+             KeptKind::Prepared => self.retained_body_bytes(),
+             KeptKind::Found => self.found.iter().map(|(_, drawing)| found_bytes(drawing)).fold(0, usize::saturating_add),
+@@ -251,7 +344,10 @@ impl PreparedBodies {
+     /// they fit, as [`PreparedBodies::rest`] keeps them).
+     pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+         match kind {
+-            KeptKind::Index => self.body_meshes.index.trim(most),
++            KeptKind::Index => {
++                self.body_meshes.index.trim(most.saturating_sub(self.projection_bytes()));
++                self.trim_projections(most.saturating_sub(self.body_meshes.index.bytes()));
++            }
+             KeptKind::Meshes => self.body_meshes.trim(most),
+             KeptKind::Prepared => self.rest_within(most),
+             KeptKind::Found => {
+@@ -289,6 +385,7 @@ impl PreparedBodies {
+     pub fn carry(&mut self, state: &Arc<ModelState>) {
+         let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
+         self.meshes = None;
++        self.projections = Vec::new();
+         self.body_meshes.only_of(state);
+         let at: BTreeMap<&str, usize> = state.bodies.iter().enumerate().map(|(index, body)| (body.name.as_str(), index)).collect();
+         let cell = |body: &solidcraft_doc::ModelBody| Arc::as_ptr(&body.display_identity()) as *const ();
+@@ -1276,7 +1373,13 @@ mod tests {
+             let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
+             Ok((scene, index))
+         };
+-        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
++        let of = |chord: f64| MeshesOf {
++            bodies: [0, 2]
++                .map(|index| MeshPlacement { index, group: index, transform: solidcraft_doc::IDENTITY.map(|row| row.map(f64::to_bits)) })
++                .into(),
++            chord: chord.to_bits(),
++            tangent_edges: true,
++        };
+         let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
+         let mut prepared = PreparedBodies::default();
+         let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
+diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01999cafb8 100644
+--- a/crates/engine/src/drawing_view_lines.rs
++++ b/crates/engine/src/drawing_view_lines.rs
+@@ -7,6 +7,7 @@
+ 
+ use cad_geom::det::DetMath;
+ use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::sync::Arc;
+ 
+ use cad_values::{Plane, Seg2, Vec2, Vec3};
+ use solidcraft_doc::Mat;
+@@ -23,7 +24,7 @@ use solidcraft_kernel::hlr::{self, Source, Visibility};
+ use super::ShownSet;
+ use super::exact::{self, Fallback, PreparedBodies};
+ use super::threads::{ThreadLine, threads};
+-use crate::mesh_lines::{self, Ask, Origin, Owner, Refused, Scene, View};
++use crate::mesh_lines::{self, Ask, Origin, Owner, Placed, Refused, View};
+ use crate::params::bad;
+ use crate::{Result, Session};
+ 
+@@ -244,7 +245,7 @@ fn lines_with(
+             let body = owner.placement as usize;
+             from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
+         };
+-        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
++        let meshed = meshed(&placed, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
+         out.extend(meshed.lines);
+         covered += meshed.covered;
+         stats = Stats {
+@@ -273,7 +274,7 @@ fn lines_with(
+ /// there for the next.
+ #[allow(clippy::too_many_arguments)]
+ fn meshed(
+-    s: &Session,
++    placed: &[Placed<'_>],
+     shown: &ShownSet,
+     frame: &ViewFrame,
+     request: &LineRequest,
+@@ -284,44 +285,68 @@ fn meshed(
+ ) -> Result<Lines> {
+     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
+     let started = web_time::Instant::now();
+-    let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
+-    let of = exact::MeshesOf { bodies: shown.bodies.iter().map(|b| b.index).collect(), chord: model_chord_mm.to_bits(), tangent_edges };
+-    let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
+-        let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+-        let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
+-        let scene = mesh_lines::prepare_placed_kept(&placed, cmd, model_chord_mm, ask, refused, kept)?;
+-        let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
+-        Ok((scene, index))
+-    })?;
+-    let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+-    if scene.placements.len() != shown.bodies.len() {
+-        return Err(bad(cmd, ONE_NAME));
+-    }
+-    // The scene places the shown bodies in the shown set's order, one placement each.
+-    for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
+-        placement.reference = body.reference;
+-        if let Some(omit) = shown.section_edges.get(&body.index) {
+-            omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
+-            for edge in &omit.omitted {
+-                if let Some(slot) = placement.visibility.get_mut(*edge) {
+-                    *slot = false;
++    let of = exact::MeshesOf::new(shown, placed, model_chord_mm, tangent_edges);
++    let want_hidden = hidden || reference_hidden;
++    // A section can clip its edges and a reference can change which parts hide others.
++    // Only a plain model view uses the saved intervals, and only in the state that made them.
++    let cacheable = shown.section_edges.is_empty()
++        && shown.cut.is_empty()
++        && shown.uncut.is_none()
++        && shown.closed.is_none()
++        && !shown.bodies.iter().any(|body| body.reference)
++        && prepared.serves(&shown.state);
++    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
++    let saved = key.as_ref().and_then(|key| prepared.projection(key));
++    let (drawing, sources, prepare_ms) = if let Some(view) = saved {
++        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
++        let drawing = view.intervals.replay(want_hidden).map_err(|e| bad(cmd, refused(e)))?;
++        (drawing, view.sources.clone(), prepare_ms)
++    } else {
++        let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
++            let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
++            let scene = mesh_lines::prepare_placed_kept(placed, cmd, model_chord_mm, ask, refused, kept)?;
++            let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
++            Ok((scene, index))
++        })?;
++        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
++        if scene.placements.len() != shown.bodies.len() {
++            return Err(bad(cmd, ONE_NAME));
++        }
++        // The scene places the shown bodies in the shown set's order, one placement each.
++        for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
++            placement.reference = body.reference;
++            if let Some(omit) = shown.section_edges.get(&body.index) {
++                omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
++                for edge in &omit.omitted {
++                    if let Some(slot) = placement.visibility.get_mut(*edge) {
++                        *slot = false;
++                    }
+                 }
++                placement.edge_clips.clone_from(&omit.partial);
++                placement.silhouette_clips.clone_from(&omit.silhouettes);
++                // Treat the suppressed joins as accounted for so the mesh cannot draw them again
++                // as silhouettes where a face of the cut is seen edge-on.
++                placement.joins.extend(&omit.faces);
++                placement.joins.sort_unstable();
++                placement.joins.dedup();
+             }
+-            placement.edge_clips.clone_from(&omit.partial);
+-            placement.silhouette_clips.clone_from(&omit.silhouettes);
+-            // Treat the suppressed joins as accounted for so the mesh cannot draw them again
+-            // as silhouettes where a face of the cut is seen edge-on.
+-            placement.joins.extend(&omit.faces);
+-            placement.joins.sort_unstable();
+-            placement.joins.dedup();
+         }
+-    }
+-    scene.reference_hides_model = reference_hides_model;
++        scene.reference_hides_model = reference_hides_model;
++        let view = View::orthographic(&frame.basis());
++        let (drawing, intervals) =
++            mesh_lines::drawing_from(&scene, &index, &[], &view, want_hidden, key.is_some()).map_err(|e| bad(cmd, refused(e)))?;
++        let sources = Arc::new(exact::Sources {
++            shared_meshes: scene.meshes.len(),
++            triangles: scene.triangle_count(),
++            tangent: scene.placements.into_iter().map(|p| p.tangent).collect(),
++        });
++        if let (Some(of), Some(intervals)) = (key, intervals) {
++            prepared.keep_projection(exact::Projection { of, intervals, sources: sources.clone() });
++        }
++        (drawing, sources, prepare_ms)
++    };
+     let has_model = shown.bodies.iter().any(|b| !b.reference);
+     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
+-    // Hidden pieces only when some are drawn: an assembly's are most of its pieces.
+-    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden)
+-        .map_err(|e| bad(cmd, refused(e)))?;
+     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
+     let mut covered = 0;
+     for line in &drawing.lines {
+@@ -339,14 +364,14 @@ fn meshed(
+     // that short of the corner.
+     let join = 2.0 * drawing.eps;
+     let runs: Vec<(Owner, Vec<(bool, Vec<Vec2>)>)> = by_owner.into_iter().map(|(owner, stretches)| (owner, chain(&stretches, join))).collect();
+-    let arcs = exact_arcs(shown, &scene, &frame.basis(), &runs);
++    let arcs = exact_arcs(shown, placed, &frame.basis(), &runs);
+     let sampled = hlr::scaled(CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, frame.paper_map().scale());
+     let near = |radius: f64| near(model_chord_mm, radius);
+     let mut out = Vec::with_capacity(runs.len());
+     for (owner, runs) in runs {
+-        let placement = scene.placements.get(owner.placement as usize).ok_or_else(|| bad(cmd, "a line names no placement"))?;
++        let flags = sources.tangent.get(owner.placement as usize).ok_or_else(|| bad(cmd, "a line names no placement"))?;
+         let source = match owner.origin {
+-            Origin::Edge(edge) => Source::Edge { edge: edge as usize, tangent: placement.tangent.get(edge as usize).copied().unwrap_or(false) },
++            Origin::Edge(edge) => Source::Edge { edge: edge as usize, tangent: flags.get(edge as usize).copied().unwrap_or(false) },
+             Origin::Silhouette(face) => Source::Silhouette { face: face as usize },
+         };
+         let arc = arcs.get(&owner);
+@@ -370,9 +395,9 @@ fn meshed(
+         out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, pieces });
+     }
+     let stats = Stats {
+-        bodies: scene.placements.len(),
+-        shared_meshes: scene.meshes.len(),
+-        triangles: scene.triangles,
++        bodies: placed.len(),
++        shared_meshes: sources.shared_meshes,
++        triangles: sources.triangles,
+         segments: drawing.segments,
+         prepare_ms,
+         projection_ms: drawing.projection_ms,
+@@ -548,7 +573,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
+ /// view, as that arc in the view's plane coordinates, by owner. `planar_edges` is asked only for
+ /// curved edges, and once for the placements of one shared mesh turned the same way: a part placed
+ /// again that way only shifts on the view's plane.
+-fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Vec<(bool, Vec<Vec2>)>)]) -> HashMap<Owner, Seg2> {
++fn exact_arcs(shown: &ShownSet, placed: &[Placed<'_>], basis: &Plane, runs: &[(Owner, Vec<(bool, Vec<Vec2>)>)]) -> HashMap<Owner, Seg2> {
+     let mut curved: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+     for (owner, pieces) in runs {
+         if let Origin::Edge(edge) = owner.origin
+@@ -557,7 +582,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+             curved.entry(owner.placement).or_default().insert(edge as usize);
+         }
+     }
+-    let class = |placement: u32| scene.placements.get(placement as usize).map(|p| (p.mesh, turn(&p.transform)));
++    let class = |placement: u32| placed.get(placement as usize).map(|p| (p.group, turn(&p.transform)));
+     let mut classes: BTreeMap<(usize, [u64; 9]), (u32, BTreeSet<usize>)> = BTreeMap::new();
+     for (&placement, edges) in &curved {
+         if let Some(key) = class(placement) {
+@@ -576,7 +601,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+     let mut out = HashMap::new();
+     for (&placement, edges) in &curved {
+         let Some((first, arcs)) = class(placement).and_then(|key| found.get(&key)) else { continue };
+-        let (Some(here), Some(there)) = (scene.placements.get(placement as usize), scene.placements.get(*first as usize)) else { continue };
++        let (Some(here), Some(there)) = (placed.get(placement as usize), placed.get(*first as usize)) else { continue };
+         let shift = shift(&here.transform) - shift(&there.transform);
+         let Some(by) = Similarity2::new(1.0, 0.0, Vec2::new(shift.dot(basis.x), shift.dot(basis.y))) else { continue };
+         for edge in edges {
+@@ -1102,7 +1127,8 @@ mod tests {
+     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
+         let (set, frame, request) = asked(s, view, tangent_edges);
+         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
+-        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
++        let placed = mesh_lines::placed(s, &set.state, |_| true, "test").unwrap();
++        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+         (exact, mesh)
+     }
+ 
+@@ -1130,10 +1156,92 @@ mod tests {
+         let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
+         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
+         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
+-        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
++        let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
++        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
+     }
+ 
++    /// Force the mesh path with a one-curve exact budget. After rest the sheet releases
++    /// the scene, so a successful redraw without a new scene proves reuse without a clock.
++    #[test]
++    fn mesh_intervals_survive_hidden_line_switches_and_follow_the_sheet_budget() {
++        use solidcraft_geom::drawing_view::NamedView::IsoFrontRight;
++        let mut s = Session::default();
++        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
++        let (set, frame, request) = asked(&s, IsoFrontRight, false);
++        let budget = hlr::Options { max_tracks: 1, ..exact::options() };
++        let draw = |hidden, prepared: &mut PreparedBodies| {
++            lines_with(&s, &set, &frame, &LineRequest { hidden, ..request }, &budget, prepared, "test").unwrap()
++        };
++        let mut prepared = PreparedBodies::default();
++        let first = draw(true, &mut prepared);
++        assert_eq!(first.made.provenance(), "mesh_projection");
++        assert!(!edges(&first, Some(Visibility::Hidden)).is_empty());
++        assert!(prepared.holds_meshes());
++        for hidden in [false, true] {
++            prepared.rest();
++            let cached = draw(hidden, &mut prepared);
++            assert!(!prepared.holds_meshes());
++            let cold = draw(hidden, &mut PreparedBodies::default());
++            assert_eq!(cached.lines, cold.lines);
++            assert_eq!(cached.covered, cold.covered);
++            assert_eq!(cached.stats.segments, cold.stats.segments);
++            assert_eq!(cached.stats.triangles, cold.stats.triangles);
++            assert_eq!(cached.stats.shared_meshes, cold.stats.shared_meshes);
++            assert_eq!(!edges(&cached, Some(Visibility::Hidden)).is_empty(), hidden);
++        }
++        prepared.shrink(exact::KeptKind::Index, 0);
++        assert_eq!(prepared.kept_bytes(exact::KeptKind::Index), 0);
++        assert_eq!(draw(true, &mut prepared).lines, first.lines);
++        assert!(prepared.holds_meshes());
++    }
++
++    #[test]
++    fn mesh_intervals_require_the_same_model_view_and_sampling() {
++        use solidcraft_geom::drawing_view::NamedView::{Front, IsoFrontRight};
++        let mut s = Session::default();
++        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
++        let (set, frame, request) = asked(&s, IsoFrontRight, false);
++        let (_, front, _) = asked(&s, Front, false);
++        let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
++        let draw = |shown: &ShownSet, frame: &ViewFrame, ask: LineRequest, prepared: &mut PreparedBodies| {
++            meshed(&placed, shown, frame, &ask, ask.chord_mm, &|_| true, prepared, "test").unwrap()
++        };
++        let mut prepared = PreparedBodies::default();
++        draw(&set, &frame, request, &mut prepared);
++        let mut moved = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
++        moved[0].transform = solidcraft_doc::rigid(Vec3::new(10., 0., 0.), Vec3::ZERO, Vec3::Z, 0.);
++        let shifted = |cache: &mut PreparedBodies| meshed(&moved, &set, &frame, &request, CHORD_MM, &|_| true, cache, "test").unwrap();
++        let shifted_lines = shifted(&mut prepared);
++        assert_eq!(shifted_lines.lines, shifted(&mut PreparedBodies::default()).lines);
++        assert_ne!(shifted_lines.lines, draw(&set, &frame, request, &mut prepared).lines);
++        let mut section = set.clone();
++        section.section_edges.entry(set.bodies[0].index).or_default().omitted.insert(0);
++        let mut reference = set.clone();
++        reference.bodies[0].reference = true;
++        let visible = LineRequest { hidden: false, ..request };
++        for (shown, basis, ask) in [
++            (&set, &front, visible),
++            (&set, &frame, LineRequest { chord_mm: CHORD_MM * 2., ..visible }),
++            (&set, &frame, LineRequest { tangent_edges: true, ..visible }),
++            (&section, &frame, visible),
++            (&reference, &frame, visible),
++        ] {
++            prepared.rest();
++            let changed = draw(shown, basis, ask, &mut prepared);
++            assert!(prepared.holds_meshes());
++            assert_eq!(changed.lines, draw(shown, basis, ask, &mut PreparedBodies::default()).lines);
++        }
++        prepared.rest();
++        draw(&set, &frame, visible, &mut prepared);
++        assert!(!prepared.holds_meshes());
++        let mut next = set.clone();
++        next.state = Arc::new((*set.state).clone());
++        prepared.carry(&next.state);
++        draw(&next, &frame, visible, &mut prepared);
++        assert!(prepared.holds_meshes());
++    }
++
+     /// Views of one shown set share the bodies they prepare (#13218): the block's iso view, after its
+     /// front view, prepares nothing and draws the lines it draws alone. A view of another model
+     /// state prepares its own and lends nothing, so the first state's views still share.
+diff --git a/crates/engine/src/mesh_lines/meshes.rs b/crates/engine/src/mesh_lines/meshes.rs
+index ee559a44e73eeeae6a59db1e4234aeda6a54c77f..46a12e8b019dc152ce29739d2bef85e9989d3f8a 100644
+--- a/crates/engine/src/mesh_lines/meshes.rs
++++ b/crates/engine/src/mesh_lines/meshes.rs
+@@ -263,16 +263,18 @@ pub(super) fn claim(counter: &AtomicUsize, amount: usize, limit: usize) -> bool
+     }
+ }
+ 
+-pub(super) fn buffer_bytes(m: &Mesh) -> usize {
++// Charge the projection for the same geometry whether the mesh came from
++// the cache or was just made. The cache accounts for any flags it retains.
++fn buffer_bytes(m: &Mesh) -> usize {
+     m.positions.capacity() * size_of::<Vec3>()
+         + m.normals.capacity() * size_of::<Vec3>()
+         + m.triangles.capacity() * size_of::<[u32; 3]>()
+         + m.tri_face.capacity() * size_of::<u32>()
+         + polyline_bytes(&m.edges)
+-        + m.seams.capacity()
+-        + m.smooth_edges.capacity()
+-        + m.sharp_edges.capacity()
+-        + adjacency_bytes(&m.edge_faces)
++}
++
++pub(super) fn kept_buffer_bytes(m: &Mesh) -> usize {
++    buffer_bytes(m) + m.seams.capacity() + m.smooth_edges.capacity() + m.sharp_edges.capacity() + adjacency_bytes(&m.edge_faces)
+ }
+ 
+ fn polyline_bytes(edges: &Vec<Vec<Vec3>>) -> usize {
+@@ -284,7 +286,8 @@ fn adjacency_bytes(adjacency: &Vec<Vec<u32>>) -> usize {
+ }
+ 
+ struct SharedEdges {
+-    adjacency: Vec<Vec<u32>>,
++    // A cached mesh already owns its adjacency. A one-use mesh lends it here.
++    adjacency: Option<Vec<Vec<u32>>>,
+     workspace: usize,
+ }
+ 
+@@ -322,17 +325,22 @@ impl MeshBudget {
+     }
+ }
+ 
+-fn trim_mesh(mesh: &mut Mesh, share: bool) -> Option<(usize, SharedEdges)> {
+-    mesh.seams = Vec::new();
+-    mesh.smooth_edges = Vec::new();
+-    mesh.sharp_edges = Vec::new();
+-    let adjacency = std::mem::take(&mut mesh.edge_faces);
+-    (share && adjacency.len() == mesh.edges.len()).then(|| {
+-        let bytes = adjacency_bytes(&adjacency);
+-        // A worker moves the edge polylines, copies their adjacency and flags each edge.
+-        let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
+-        (bytes, SharedEdges { adjacency, workspace })
+-    })
++fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> {
++    // A unique mesh can shed all display metadata. Never clone a shared one to trim it.
++    let adjacency = Arc::get_mut(mesh).map(|m| {
++        m.seams = Vec::new();
++        m.smooth_edges = Vec::new();
++        m.sharp_edges = Vec::new();
++        std::mem::take(&mut m.edge_faces)
++    });
++    let faces = adjacency.as_ref().unwrap_or(&mesh.edge_faces);
++    if !share || faces.len() != mesh.edges.len() {
++        return None;
++    }
++    // Charge the adjacency even if the original cache already holds it.
++    let bytes = adjacency_bytes(faces);
++    let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
++    Some((bytes, SharedEdges { adjacency, workspace }))
+ }
+ 
+ fn rigid(m: &Mat) -> bool {
+@@ -368,7 +376,7 @@ pub(crate) fn prepare(
+ 
+ /// The export meshes of already placed bodies, including a drawing view's cut geometry.
+ pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
+-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, &mut KeptMeshes::default(), tessellate)
++    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, None, tessellate)
+ }
+ 
+ /// [`prepare_placed`], meshing only the bodies `kept` holds no mesh of, and keeping what it meshes there.
+@@ -380,7 +388,7 @@ pub(crate) fn prepare_placed_kept(
+     says: fn(Refused) -> String,
+     kept: &mut KeptMeshes,
+ ) -> Result<Scene> {
+-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, kept, tessellate)
++    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, Some(kept), tessellate)
+ }
+ 
+ fn prepare_limited(
+@@ -390,28 +398,34 @@ fn prepare_limited(
+     ask: Ask,
+     says: fn(Refused) -> String,
+     limit: usize,
+-    kept: &mut KeptMeshes,
++    kept: Option<&mut KeptMeshes>,
+     make: impl Fn(&Placed<'_>, &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> + Sync,
+ ) -> Result<Scene> {
+     let progress = Stage::new("dxf_meshes", items.len());
+-    // A body kept unchanged is copied from `kept`; one meshed here is kept there afterwards.
++    // Share the actual buffers with the drawing cache. Do not stage a whole second
++    // assembly before enforcing the cache budget. One-shot exports stage nothing.
+     let made = Mutex::new(Vec::new());
+-    let found: &KeptMeshes = kept;
+-    let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Mesh> {
+-        if let Some(mesh) = found.find(item.body, tolerance) {
+-            return Ok(Mesh::clone(&mesh));
++    let staged = AtomicUsize::new(0);
++    let found = kept.as_deref();
++    let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Arc<Mesh>> {
++        if let Some(mesh) = found.and_then(|cache| cache.find(item.body, tolerance)) {
++            return Ok(mesh);
+         }
+-        let mesh = make(item, tolerance)?;
+-        let entry = KeptMesh {
+-            cell: cell_of(item.body),
+-            body: item.body.body.clone(),
+-            shown_at: shown_at(item.body),
+-            tolerance: *tolerance,
+-            bytes: buffer_bytes(&mesh),
+-            mesh: Arc::new(mesh.clone()),
+-        };
+-        if let Ok(mut made) = made.lock() {
+-            made.push(entry);
++        let mesh = Arc::new(make(item, tolerance)?);
++        if found.is_some() {
++            let bytes = kept_buffer_bytes(&mesh);
++            if claim(&staged, bytes, KEPT_MESH_BYTES)
++                && let Ok(mut made) = made.lock()
++            {
++                made.push(KeptMesh {
++                    cell: cell_of(item.body),
++                    body: item.body.body.clone(),
++                    shown_at: shown_at(item.body),
++                    tolerance: *tolerance,
++                    bytes,
++                    mesh: mesh.clone(),
++                });
++            }
+         }
+         Ok(mesh)
+     };
+@@ -438,12 +452,12 @@ fn prepare_limited(
+     let budget = (!followers.is_empty()).then(|| Mutex::new(MeshBudget::new(limit)));
+     let tolerance = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(solidcraft_kernel::DISPLAY_ANGLE) };
+     let mut prepared: Vec<Option<Prepared>> = (0..items.len()).map(|_| None).collect();
+-    let mut meshes: Vec<Option<Mesh>> = (0..firsts.len()).map(|_| None).collect();
++    let mut meshes: Vec<Option<Arc<Mesh>>> = (0..firsts.len()).map(|_| None).collect();
+     // The bodies with the most faces start first: one large body meshed last would keep the scene
+     // waiting on it alone while the other workers have finished.
+     let order = heaviest_first(mesh_jobs.iter().map(|&index| items.get(index).map_or(0, |item| item.body.body.face_count())));
+     let mesh_jobs: Vec<usize> = order.into_iter().filter_map(|k| mesh_jobs.get(k).copied()).collect();
+-    let job = |&index: &usize| -> solidcraft_kernel::Result<std::result::Result<(Prepared, Option<Mesh>), Refused>> {
++    let job = |&index: &usize| -> solidcraft_kernel::Result<std::result::Result<(Prepared, Option<Arc<Mesh>>), Refused>> {
+         if let Err(refused) = progress.check() {
+             return Ok(Err(refused));
+         }
+@@ -503,7 +517,7 @@ fn prepare_limited(
+             // Reclassify only its edges: seams and authored splits are evaluated in place.
+             let mut mesh = Mesh {
+                 edges: source.edges.iter().map(|line| line.iter().map(|point| apply_point(&item.transform, *point)).collect()).collect(),
+-                edge_faces: reuse.adjacency.clone(),
++                edge_faces: reuse.adjacency.as_ref().unwrap_or(&source.edge_faces).clone(),
+                 ..Mesh::default()
+             };
+             item.body.body.flag_mesh_edges(&mut mesh);
+@@ -522,7 +536,7 @@ fn prepare_limited(
+             *slot = Some(edges);
+         }
+     }
+-    let meshes = meshes.into_iter().map(|m| m.map(Arc::new).ok_or_else(|| bad(cmd, "missing export geometry"))).collect::<Result<Vec<_>>>()?;
++    let meshes = meshes.into_iter().map(|m| m.ok_or_else(|| bad(cmd, "missing export geometry"))).collect::<Result<Vec<_>>>()?;
+     let mut placements = Vec::with_capacity(items.len());
+     let mut triangles = 0usize;
+     for (item, p) in items.iter().zip(prepared) {
+@@ -543,7 +557,9 @@ fn prepare_limited(
+         });
+     }
+     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);
+-    kept.keep(made.into_inner().unwrap_or_default());
++    if let Some(kept) = kept {
++        kept.keep(made.into_inner().unwrap_or_default());
++    }
+     Ok(Scene { meshes, placements, triangles, bytes, sources: ask.sources, reference_hides_model: true })
+ }
+ 
+@@ -685,14 +701,15 @@ mod tests {
+ 
+     #[test]
+     fn optional_adjacency_yields_to_required_mesh_buffers() {
+-        let mut first = Mesh { edges: vec![vec![Vec3::ZERO, Vec3::X]], edge_faces: vec![vec![0, 1]], ..Mesh::default() };
++        let first = Mesh { edges: vec![vec![Vec3::ZERO, Vec3::X]], edge_faces: vec![vec![0, 1]], ..Mesh::default() };
+         let extra = Mesh { positions: vec![Vec3::ZERO; 4], ..Mesh::default() };
++        let mut first = Arc::new(first);
+         let shared = trim_mesh(&mut first, true);
+-        let geometry = buffer_bytes(&first) + buffer_bytes(&extra);
++        let geometry = kept_buffer_bytes(&first) + kept_buffer_bytes(&extra);
+         let mut budget = MeshBudget::new(geometry);
+-        assert!(budget.retain(buffer_bytes(&first), 0, shared));
++        assert!(budget.retain(kept_buffer_bytes(&first), 0, shared));
+         assert!(!budget.shared.is_empty());
+-        assert!(budget.retain(buffer_bytes(&extra), 1, None));
++        assert!(budget.retain(kept_buffer_bytes(&extra), 1, None));
+         assert!(budget.shared.is_empty());
+         assert_eq!(budget.geometry, geometry);
+         assert_eq!(budget.remaining(), 0);
+@@ -715,7 +732,7 @@ mod tests {
+             tessellate(item, tolerance)
+         };
+         let run_at_limit = |items: &[Placed<'_>], limit| {
+-            prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, &mut KeptMeshes::default(), counted)
++            prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, Some(&mut KeptMeshes::default()), counted)
+         };
+         let reuse = run_at_limit(&items, MESH_BYTES).unwrap();
+         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+@@ -779,6 +796,40 @@ mod tests {
+         assert_eq!(placed(&s, &world, |b| b.definition_name() != "Plate", "test").unwrap().len(), 2);
+     }
+ 
++    #[test]
++    fn a_drawing_shares_mesh_buffers_but_classifies_each_view_separately() {
++        let mut s = Session::default();
++        let part = s.execute("component.create", &serde_json::json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
++        s.execute("solid.box", &serde_json::json!({"length":10, "width":8, "height":5, "operation":"new"})).unwrap();
++        s.execute("occurrence.copy", &serde_json::json!({"occurrence":part, "translate":[30,0,0]})).unwrap();
++        s.execute("component.activate", &serde_json::json!({"component":0})).unwrap();
++        let world = s.world_state().unwrap();
++        let items = placed(&s, &world, |_| true, "test").unwrap();
++        let mut kept = KeptMeshes::default();
++        let mut previous = None;
++        for tangent_edges in [false, true, false] {
++            let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
++            let scene = prepare_placed_kept(&items, "test", 0.02, ask, |r| r.to_string(), &mut kept).unwrap();
++            let fresh = prepare_placed(&items, "test", 0.02, ask, |r| r.to_string()).unwrap();
++            assert_eq!(scene.meshes.len(), 1);
++            assert_eq!(scene.placements.len(), 2);
++            assert_eq!(scene.bytes, fresh.bytes);
++            assert_eq!(scene.triangles, fresh.triangles);
++            let mesh = &scene.meshes[0];
++            assert!(Arc::ptr_eq(mesh, &kept.kept[0].mesh));
++            assert_eq!(kept.bytes(), kept_buffer_bytes(mesh));
++            if let Some(prev) = previous.replace(mesh.clone()) {
++                assert!(Arc::ptr_eq(&prev, mesh));
++            }
++            for (a, b) in scene.placements.iter().zip(&fresh.placements) {
++                assert_eq!((&a.visibility, &a.tangent, &a.joins), (&b.visibility, &b.tangent, &b.joins));
++            }
++        }
++        kept.trim(0);
++        assert_eq!(kept.bytes(), 0);
++        assert!(!previous.unwrap().triangles.is_empty());
++    }
++
+     /// The meshes made for one scene serve the next: a body the design holds unchanged is not
+     /// meshed again, at the same chord, and gives the same scene as meshing it would; a body a
+     /// change made anew is meshed, and so is every body at another chord.
+@@ -804,7 +855,7 @@ mod tests {
+             let world = s.world_state().unwrap();
+             kept.only_of(&world);
+             let items = placed(s, &world, |_| true, "test").unwrap();
+-            let scene = prepare_limited(&items, "test", chord, ask, |why| why.to_string(), MESH_BYTES, kept, counted).unwrap();
++            let scene = prepare_limited(&items, "test", chord, ask, |why| why.to_string(), MESH_BYTES, Some(kept), counted).unwrap();
+             let fresh = prepare_placed(&items, "test", chord, ask, |why| why.to_string()).unwrap();
+             for (a, b) in scene.meshes.iter().zip(&fresh.meshes) {
+                 assert_eq!((&a.positions, &a.triangles, &a.edges), (&b.positions, &b.triangles, &b.edges));
+diff --git a/crates/engine/src/mesh_lines/mod.rs b/crates/engine/src/mesh_lines/mod.rs
+index 0e6741ab5d9381217df2157c455014c104b9a422..3d46a0ce1011fcfd08b6594358ae0d84a09bd37a 100644
+--- a/crates/engine/src/mesh_lines/mod.rs
++++ b/crates/engine/src/mesh_lines/mod.rs
+@@ -35,6 +35,7 @@ pub(crate) use projection::Path;
+ pub(crate) use projection::View;
+ pub(crate) use projection::clip;
+ pub(crate) use scene::Index;
++pub(crate) use scene::Intervals;
+ pub(crate) use scene::drawing;
+ pub(crate) use scene::drawing_from;
+ #[cfg(test)]
+diff --git a/crates/engine/src/mesh_lines/projection.rs b/crates/engine/src/mesh_lines/projection.rs
+index e27fce96e49a73a675784ddc2d8d839c06e4c7bd..9e7d4c745c90aad225c9c7cb6deef36f2fa9c5b5 100644
+--- a/crates/engine/src/mesh_lines/projection.rs
++++ b/crates/engine/src/mesh_lines/projection.rs
+@@ -246,7 +246,7 @@ pub(super) fn key(p: Vec3, eps: f64) -> [i64; 3] {
+ /// owners, a stretch belongs to its nearest visible owner, else its nearest hidden one (owners level
+ /// within `eps` go in [`Owner`] order), and ends where that changes; the others there are counted
+ /// as covered (`covered` on the drawn line).
+-pub(super) fn merge_lines(lines: Vec<Line>, eps: f64) -> Vec<Line> {
++pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64) -> Vec<Line> {
+     type Events = (Vec2, Vec2, Vec<(f64, Option<Owner>, i32, i32, f64)>);
+     let mut groups: BTreeMap<[i64; 3], Events> = BTreeMap::new();
+     for line in lines {
+diff --git a/crates/engine/src/mesh_lines/scene.rs b/crates/engine/src/mesh_lines/scene.rs
+index fb8b4ebf620d77859615f32a5dec2fa95a1e0969..e798b1a75ec9a0fce131c5a7cdd9de13af2d080e 100644
+--- a/crates/engine/src/mesh_lines/scene.rs
++++ b/crates/engine/src/mesh_lines/scene.rs
+@@ -107,7 +107,7 @@ impl Shared {
+     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
+     fn heap_bytes(&self) -> usize {
+         use std::mem::size_of;
+-        super::meshes::buffer_bytes(&self.mesh)
++        super::meshes::kept_buffer_bytes(&self.mesh)
+             + self.tree.nodes.capacity() * size_of::<Node>()
+             + self.tree.ids.capacity() * size_of::<usize>()
+             + self.edges.capacity() * size_of::<Edge>()
+@@ -581,7 +581,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
+     let start = Instant::now();
+     let index = index(scene, sketch)?;
+     let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
+-    let mut drawing = drawing_from(scene, &index, sketch, view, true)?;
++    let (mut drawing, _) = drawing_from(scene, &index, sketch, view, true, false)?;
+     drawing.projection_ms += indexed_ms;
+     Ok(drawing)
+ }
+@@ -627,16 +627,55 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
+     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
+         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
+     }
+-    let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
++    let bytes = scene.meshes.iter().map(|m| super::meshes::kept_buffer_bytes(m)).fold(0usize, usize::saturating_add);
+     kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
+     Ok(Index { eps, shared })
+ }
+ 
++/// A sheet can reuse the stretches before the merge when it switches hidden lines.
++/// A hidden stretch can change where the merge splits a visible one and which owners
++/// it counts as covered. Filter before merging, in the original order, on every switch.
++pub(crate) struct Intervals {
++    lines: Vec<Line>,
++    segments: usize,
++    eps: f64,
++}
++
++impl Intervals {
++    pub(crate) fn bytes(&self) -> usize {
++        self.lines.capacity().saturating_mul(size_of::<Line>())
++    }
++
++    pub(crate) fn replay(&self, hidden: bool) -> Result<Drawing, Refused> {
++        let start = Instant::now();
++        let progress = Stage::new("dxf_occlusion", self.segments);
++        progress.check()?;
++        let lines = merge_lines(self.lines.iter().filter(|line| hidden || !line.hidden).cloned(), self.eps);
++        progress.advance(self.segments)?;
++        Ok(Drawing {
++            lines,
++            work: 0,
++            segments: self.segments,
++            projection_ms: 0.,
++            occlusion_ms: start.elapsed().as_secs_f64() * 1000.,
++            sketch: Vec::new(),
++            eps: self.eps,
++        })
++    }
++}
++
+ /// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]). Without
+ /// `hidden`, the scene's lines come without their hidden pieces: none is made, so none counts
+-/// against [`MAX_LINES`]. The visible ones are the same, as a visible stretch is drawn over a hidden
+-/// one.
+-pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View, hidden: bool) -> Result<Drawing, Refused> {
++/// against [`MAX_LINES`]. Only a successful projection including hidden lines can supply both modes.
++/// A sheet can keep it when there is just the model, with no sketch or separate reference merge.
++pub(crate) fn drawing_from(
++    scene: &Scene,
++    index: &Index,
++    sketch: &[Part],
++    view: &View,
++    hidden: bool,
++    retain: bool,
++) -> Result<(Drawing, Option<Intervals>), Refused> {
+     let start = Instant::now();
+     let (eps, shared) = (index.eps, index.shared.as_slice());
+     let count = AtomicUsize::new(0);
+@@ -724,7 +763,12 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view:
+     // Apart, so a reference line on one stretch with a model line never takes the model's place.
+     let (reference, model): (Vec<Line>, Vec<Line>) =
+         results.into_iter().flat_map(|(lines, _)| lines).partition(|line| line.owner.is_some_and(|o| is_reference(scene, o)));
+-    let mut lines = merge_lines(model, eps);
++    let (mut lines, intervals) = if retain && hidden && sketch.is_empty() && !scene.placements.iter().any(|p| p.reference) {
++        let lines = merge_lines(model.iter().cloned(), eps);
++        (lines, Some(Intervals { lines: model, segments: segment_count, eps }))
++    } else {
++        (merge_lines(model, eps), None)
++    };
+     lines.extend(merge_lines(reference, eps));
+     progress.check()?;
+     // Shown sketch curves: finished sketches are split where bodies cover them, like body
+@@ -807,7 +851,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view:
+     let work = results.iter().fold(work, |n: usize, (_, spent)| n.saturating_add(*spent));
+     let sketch = results.into_iter().flat_map(|(paths, _)| paths).collect();
+     progress.check()?;
+-    Ok(Drawing {
++    let drawing = Drawing {
+         lines,
+         work,
+         segments: count.load(Ordering::Relaxed),
+@@ -815,7 +859,8 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view:
+         occlusion_ms: start.elapsed().as_secs_f64() * 1000.,
+         sketch,
+         eps,
+-    })
++    };
++    Ok((drawing, intervals))
+ }
+ 
+ #[cfg(test)]
+@@ -823,6 +868,28 @@ mod tests {
+     use super::*;
+     use cad_geom::det::DetMath;
+     use solidcraft_viewport::Camera;
++    /// A rear edge behind the middle of a front edge changes only the covered flag.
++    /// Dropping hidden strokes from a finished drawing would leave the wrong flag.
++    #[test]
++    fn mesh_intervals_merge_only_owners_in_the_requested_mode() {
++        let edge = |id| Some(Owner { placement: 0, origin: Origin::Edge(id) });
++        let line = |id, a, b, hidden| Line {
++            a: cad_values::Vec2::new(a, 0.),
++            b: cad_values::Vec2::new(b, 0.),
++            owner: edge(id),
++            depth: if hidden { 0. } else { 1. },
++            hidden,
++            covered: false,
++        };
++        let intervals = Intervals { lines: vec![line(0, 3., 7., true), line(1, 0., 10., false)], segments: 2, eps: 1e-8 };
++        for hidden in [true, false, true] {
++            let drawing = intervals.replay(hidden).unwrap();
++            assert_eq!(drawing.lines.len(), 1);
++            let stroke = &drawing.lines[0];
++            assert_eq!((stroke.a.x, stroke.b.x, stroke.owner, stroke.hidden, stroke.covered), (0., 10., edge(1), false, hidden));
++        }
++    }
++
+     #[test]
+     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
+         let mut c = Coverage::default();
+@@ -937,7 +1004,7 @@ mod tests {
+                 assert_eq!(canonical(actual.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
+                 // Without hidden pieces: the same visible ones, and nothing else.
+                 let index = index(&scene, &[]).unwrap();
+-                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false).unwrap();
++                let (visible, _) = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false, false).unwrap();
+                 let mut expected = expected;
+                 assert!(expected.iter().any(|(.., hidden)| *hidden), "yaw={yaw}, pitch={pitch}, fov={fov}: the boxes hide each other");
+                 expected.retain(|(.., hidden)| !hidden);
+@@ -977,7 +1044,7 @@ mod tests {
+         let again = scene(box_mesh(), 5.);
+         let taken = index_kept(&again, &[], &mut kept).unwrap();
+         assert!(Arc::ptr_eq(&made.shared[0], &taken.shared[0]));
+-        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true).unwrap().lines);
++        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true, false).unwrap().0.lines);
+         assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
+         let mut moved = box_mesh();
+         moved.positions[6].z += 0.5;
+diff --git a/crates/kernel-solidcore/examples/step_native_worker.rs b/crates/kernel-solidcore/examples/step_native_worker.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a6b05d72fe0d234b7a67e5a17d3fc38868c93eb
+--- /dev/null
++++ b/crates/kernel-solidcore/examples/step_native_worker.rs
+@@ -0,0 +1,57 @@
++//! Optional Windows x64 STEP worker. Build separately for each target CPU, without host pins.
++//! The host passes an import-store identity and one whole STEP document, never file paths.
++//! Only the kernel's completed native cache record and its actual key go back to the parent.
++
++use solidcraft_kernel_solidcore::{ImportStore, step_import_shared, wait_for_kept_imports, with_import_store};
++use std::io::{self, Read, Write};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++struct Response {
++    identity: String,
++    sent: AtomicBool,
++}
++
++impl ImportStore for Response {
++    fn identity(&self) -> &str {
++        &self.identity
++    }
++
++    fn read(&self, _: &str) -> Option<Vec<u8>> {
++        None
++    }
++
++    fn write(&self, key: &str, bytes: &[u8]) {
++        let mut out = io::stdout().lock();
++        if key.len() == 64
++            && out.write_all(key.as_bytes()).is_ok()
++            && out.write_all(&(bytes.len() as u64).to_le_bytes()).is_ok()
++            && out.write_all(bytes).is_ok()
++            && out.flush().is_ok()
++        {
++            self.sent.store(true, Ordering::Release);
++        }
++    }
++}
++
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    let mut input = io::stdin().lock();
++    let mut size = [0; 2];
++    input.read_exact(&mut size)?;
++    let mut identity = vec![0; u16::from_le_bytes(size) as usize];
++    input.read_exact(&mut identity)?;
++    let store = Arc::new(Response { identity: String::from_utf8(identity)?, sent: AtomicBool::new(false) });
++    let mut text = String::new();
++    const LIMIT: u64 = 512 * 1024 * 1024;
++    if input.take(LIMIT + 1).read_to_string(&mut text)? as u64 > LIMIT {
++        return Err("STEP input exceeds the worker budget".into());
++    }
++    // Keep the import alive until its asynchronous checks have delivered the complete record.
++    let import = with_import_store(store.clone(), || step_import_shared(&text))?;
++    wait_for_kept_imports();
++    drop(import);
++    if !store.sent.load(Ordering::Acquire) {
++        return Err("STEP import did not produce a complete record".into());
++    }
++    Ok(())
++}
+diff --git a/crates/kernel-solidcore/src/step_in/mod.rs b/crates/kernel-solidcore/src/step_in/mod.rs
+index bfbed4956bc26a3bb41d3b41814b8a1f0bbe71ee..738881b2b15b0ee06f1bdca12f6d9c818d6ebcc4 100644
+--- a/crates/kernel-solidcore/src/step_in/mod.rs
++++ b/crates/kernel-solidcore/src/step_in/mod.rs
+@@ -14,6 +14,8 @@ mod pmi;
+ pub mod records;
+ mod store;
+ mod tessellated;
++#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
++mod worker;
+ 
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::sync::Arc;
+@@ -2193,6 +2195,25 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
+         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+         return Ok(imp);
+     }
++    // Only a cold, whole, default native read may use an optional helper. Keep nested
++    // worker budgets, selected bodies, the incremental API and other rigor settings local.
++    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
++    if body_index.is_none()
++        && heal
++        && workers == parallel::workers()
++        && crate::rigor::rigor() == crate::rigor::Rigor::Certified
++        && let Some((store, stored_key)) = &stored
++    {
++        let imported = worker::read(text, store.as_ref(), stored_key);
++        if crate::watch::cancelled() {
++            return Err(crate::watch::cancelled_error("STEP import"));
++        }
++        if let Some(imp) = imported {
++            let imp = with_file_time_stamp(Arc::new(imp), text);
++            remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
++            return Ok(imp);
++        }
++    }
+     LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
+ }
+ 
+diff --git a/crates/kernel-solidcore/src/step_in/tests.rs b/crates/kernel-solidcore/src/step_in/tests.rs
+index 51ec2faee40747cbc7db6ff44bc1ce052b599e3f..76aaefbee7d586436a3a1fe810d1c91be9722c15 100644
+--- a/crates/kernel-solidcore/src/step_in/tests.rs
++++ b/crates/kernel-solidcore/src/step_in/tests.rs
+@@ -13139,3 +13139,36 @@ fn benchmark_structure_read() {
+     solidcraft_profile::set_enabled(false);
+     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+ }
++
++/// Run explicitly with a pinned worker alongside this test binary on a compatible CPU.
++#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
++#[test]
++#[ignore = "requires a local CPU-specific worker and a matching build-time pin"]
++fn step_worker_restores_a_checked_assembly_and_its_cached_copy() {
++    let mut text = two_instance_assembly();
++    text.push_str(&" ".repeat(64 * 1024));
++    let storage = Arc::new(MemoryStore::default());
++    let comparison = step_import(&text).unwrap();
++    let (_, key) = with_import_store(storage.clone(), || store::find(&pinned_text(&text), None, true)).unwrap();
++    let from_worker = worker::read(&text, storage.as_ref(), &key).expect("the pinned helper must run");
++    let cached = store::load(storage.as_ref(), &key).unwrap();
++    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(from_worker).unwrap()));
++    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(cached).unwrap()));
++
++    // Also exercise the public entry point. A persisted hit must skip worker dispatch.
++    let storage = Arc::new(MemoryStore::default());
++    let open = || {
++        forget_recent_step_imports();
++        let mark = solidcraft_profile::mark();
++        let imp = with_import_store(storage.clone(), || step_import_shared(&text)).unwrap();
++        let worker_calls = mark.report().rows.iter().filter(|row| row.name == "step.worker").count();
++        assert_eq!(import_fingerprint(&comparison), import_fingerprint(&imp));
++        worker_calls
++    };
++    solidcraft_profile::set_enabled(true);
++    let first = open();
++    let next = open();
++    solidcraft_profile::set_enabled(false);
++    assert_eq!((first, next), (1, 0));
++    assert_eq!(storage.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
++}
+diff --git a/crates/kernel-solidcore/src/step_in/worker.rs b/crates/kernel-solidcore/src/step_in/worker.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..de6e0446c32251cac2ba486e84cf4707770f3852
+--- /dev/null
++++ b/crates/kernel-solidcore/src/step_in/worker.rs
+@@ -0,0 +1,223 @@
++//! Optional CPU-specific STEP helpers for native x64 builds. No pins means no
++//! subprocess or file probe. A missing or incompatible helper is a cache miss.
++use super::{ImportStore, StepImport, store};
++use crate::watch;
++use sha2::{Digest, Sha256};
++use std::arch::x86_64::{__cpuid, CpuidResult};
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::os::windows::fs::OpenOptionsExt;
++use std::os::windows::process::CommandExt;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++
++const AMD: Option<&str> = option_env!("SOLIDCRAFT_STEP_ZEN2_SHA256");
++const V3: Option<&str> = option_env!("SOLIDCRAFT_STEP_V3_SHA256");
++const MAX_REPLY: u64 = 2 << 30;
++const MIN_TEXT: usize = 64 * 1024;
++const MAX_TEXT: usize = 512 * 1024 * 1024;
++
++macro_rules! enabled {
++    ($($feature:tt),+ $(,)?) => {
++        true $(&& std::arch::is_x86_feature_detected!($feature))+
++    };
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum CpuVendor {
++    Amd,
++    Intel,
++    Other,
++}
++
++impl CpuVendor {
++    fn from_cpuid(leaf_zero: CpuidResult) -> Self {
++        let mut signature = [0; 12];
++        signature[..4].copy_from_slice(&leaf_zero.ebx.to_le_bytes());
++        signature[4..8].copy_from_slice(&leaf_zero.edx.to_le_bytes());
++        signature[8..].copy_from_slice(&leaf_zero.ecx.to_le_bytes());
++        match &signature {
++            b"AuthenticAMD" => Self::Amd,
++            b"GenuineIntel" => Self::Intel,
++            _ => Self::Other,
++        }
++    }
++}
++
++fn supports_zen2_worker() -> bool {
++    supports_avx2_worker() && enabled!("sse4a", "adx", "aes", "pclmulqdq", "rdrand", "rdseed", "sha", "xsavec", "xsaveopt", "xsaves",)
++}
++
++fn supports_avx2_worker() -> bool {
++    // x86-64-v3 includes the long-mode LAHF/SAHF bit. std's AVX checks
++    // also check whether the OS made the XMM and YMM registers available.
++    __cpuid(0x8000_0000).eax >= 0x8000_0001
++        && __cpuid(0x8000_0001).ecx & 1 != 0
++        && enabled!(
++            "sse3",
++            "ssse3",
++            "sse4.1",
++            "sse4.2",
++            "popcnt",
++            "cmpxchg16b",
++            "avx",
++            "avx2",
++            "bmi1",
++            "bmi2",
++            "f16c",
++            "fma",
++            "lzcnt",
++            "movbe",
++            "xsave",
++        )
++}
++
++fn choose_worker<T>(vendor: CpuVendor, amd: impl FnOnce() -> Option<T>, avx2: impl FnOnce() -> Option<T>) -> Option<(T, &'static str)> {
++    if vendor == CpuVendor::Amd
++        && let Some(executable) = amd()
++    {
++        return Some((executable, "znver2"));
++    }
++    avx2().map(|executable| (executable, "x86-64-v3"))
++}
++
++/// Only load the adjacent helper fixed by the packager when compiling the host.
++/// Hold the handle without write/delete sharing until the process is launched.
++fn pinned(host: &Path, name: &str, pin: Option<&str>) -> Option<(PathBuf, File)> {
++    let expected = pin?;
++    let exe = host.with_file_name(name);
++    let mut file = OpenOptions::new().read(true).share_mode(1).open(&exe).ok()?;
++    let mut hash = Sha256::new();
++    io::copy(&mut file, &mut hash).ok()?;
++    (format!("{:x}", hash.finalize()) == expected).then_some((exe, file))
++}
++
++fn response(mut input: impl Read, key: &str, budget: u64) -> io::Result<Vec<u8>> {
++    let mut header = [0; 64];
++    input.read_exact(&mut header)?;
++    if header != key.as_bytes() {
++        return Err(io::Error::other("wrong STEP cache key"));
++    }
++    let mut length = [0; 8];
++    input.read_exact(&mut length)?;
++    let n = u64::from_le_bytes(length);
++    if n == 0 || n > budget.min(MAX_REPLY) {
++        return Err(io::Error::other("STEP response exceeds budget"));
++    }
++    let mut bytes = Vec::new();
++    bytes.try_reserve_exact(n as usize).map_err(io::Error::other)?;
++    bytes.resize(n as usize, 0);
++    input.read_exact(&mut bytes)?;
++    if input.read(&mut [0])? != 0 {
++        return Err(io::Error::other("wrong STEP response size"));
++    }
++    Ok(bytes)
++}
++
++fn exchange(exe: &Path, identity: &str, text: &str, key: &str, budget: u64) -> io::Result<Vec<u8>> {
++    let len = u16::try_from(identity.len()).map_err(io::Error::other)?;
++    let mut child = Command::new(exe).creation_flags(0x0800_0000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
++    let outcome = std::thread::scope(|scope| {
++        let mut writer = child.stdin.take().ok_or_else(|| io::Error::other("no STEP input pipe"))?;
++        let reader = child.stdout.take().ok_or_else(|| io::Error::other("no STEP output pipe"))?;
++        // Keep the calling thread free to cancel both a blocked write and a blocked read.
++        let task = std::thread::Builder::new().spawn_scoped(scope, move || {
++            writer.write_all(&len.to_le_bytes())?;
++            writer.write_all(identity.as_bytes())?;
++            writer.write_all(text.as_bytes())?;
++            drop(writer);
++            response(reader, key, budget)
++        })?;
++        let start = Instant::now();
++        let success = loop {
++            match child.try_wait() {
++                Ok(Some(exit)) => break exit.success(),
++                Ok(None) if !watch::cancelled() && start.elapsed() < Duration::from_secs(240) => std::thread::sleep(Duration::from_millis(10)),
++                _ => {
++                    let _ = child.kill();
++                    break false;
++                }
++            }
++        };
++        let answer = task.join().map_err(|_| io::Error::other("STEP pipe stopped"))?;
++        if !success {
++            return Err(io::Error::other("STEP worker unavailable"));
++        }
++        answer
++    });
++    if outcome.is_err() {
++        let _ = child.kill();
++    }
++    let _ = child.wait();
++    outcome
++}
++
++pub(super) fn read(text: &str, store: &dyn ImportStore, key: &str) -> Option<StepImport> {
++    if AMD.is_none() && V3.is_none() || !(MIN_TEXT..=MAX_TEXT).contains(&text.len()) || watch::cancelled() {
++        return None;
++    }
++    let budget = crate::available_memory_bytes()?.saturating_sub(2 << 30) / 4;
++    if budget < text.len() as u64 {
++        return None;
++    }
++    let host = std::env::current_exe().ok()?;
++    let vendor = CpuVendor::from_cpuid(__cpuid(0));
++    let ((exe, _guard), target) = choose_worker(
++        vendor,
++        || if AMD.is_some() && supports_zen2_worker() { pinned(&host, "solidcraft-step-worker.exe", AMD) } else { None },
++        || if V3.is_some() && supports_avx2_worker() { pinned(&host, "solidcraft-step-worker-avx2.exe", V3) } else { None },
++    )?;
++    let _span = solidcraft_profile::span("import", "step.worker").arg("target", target);
++    let bytes = exchange(&exe, store.identity(), text, key, budget).ok()?;
++    if watch::cancelled() {
++        return None;
++    }
++    let result = store::decode(&bytes).ok()?;
++    if watch::cancelled() {
++        return None;
++    }
++    store.write(key, &bytes);
++    Some(result)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn step_worker_checks_cpu_and_can_stay_in_process() {
++        let vendor = |bytes: &[u8; 12]| {
++            CpuVendor::from_cpuid(CpuidResult {
++                eax: 0,
++                ebx: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
++                edx: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
++                ecx: u32::from_le_bytes(bytes[8..].try_into().unwrap()),
++            })
++        };
++        let amd = vendor(b"AuthenticAMD");
++        let intel = vendor(b"GenuineIntel");
++        assert_eq!(amd, CpuVendor::Amd);
++        assert_eq!(intel, CpuVendor::Intel);
++        let yes = || Some(());
++        let no = || None;
++        assert_eq!(choose_worker(amd, yes, yes), Some(((), "znver2")));
++        assert_eq!(choose_worker(amd, no, yes), Some(((), "x86-64-v3")));
++        assert_eq!(choose_worker(intel, yes, yes), Some(((), "x86-64-v3")));
++        assert_eq!(choose_worker(intel, yes, no), None);
++        assert_eq!(choose_worker(CpuVendor::Other, no, no), None);
++        let here = std::env::current_exe().unwrap();
++        assert!(pinned(&here, "solidcraft-step-worker.exe", None).is_none());
++        assert!(pinned(&here, "solidcraft-step-worker.exe", Some("wrong")).is_none());
++    }
++
++    #[test]
++    fn step_worker_refuses_a_wrong_key_truncation_trailing_data_or_excess() {
++        let key = "a".repeat(64);
++        let data = [key.as_bytes(), &3_u64.to_le_bytes(), b"abc"].concat();
++        assert_eq!(response(data.as_slice(), &key, 3).unwrap(), b"abc");
++        assert!(response(data.as_slice(), &"b".repeat(64), 3).is_err());
++        assert!(response(&data[..74], &key, 3).is_err());
++        assert!(response([data.as_slice(), b"!"].concat().as_slice(), &key, 4).is_err());
++        assert!(response(data.as_slice(), &key, 2).is_err());
++    }
++}
