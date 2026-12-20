@@ -1,0 +1,387 @@
+diff --git a/crates/doc/src/drawing/centre_circle.rs b/crates/doc/src/drawing/centre_circle.rs
+index 4b96cd9c8c060f84cec04e9f1a0c6c41c0a302a5..21836a27af259c7911e158bd9b128e2b1ba79a7a 100644
+--- a/crates/doc/src/drawing/centre_circle.rs
++++ b/crates/doc/src/drawing/centre_circle.rs
+@@ -60,7 +60,7 @@ pub struct Resolved {
+ }
+ 
+ impl Document {
+-    /// Finds each hole face-on, as a centre mark does, then the one circle through their centres
++    /// Finds each hole face-on, then the one circle through their centres
+     /// in the view's plane. Never a best fit: a centre off the circle by more than the bodies'
+     /// tolerance leaves it unmeasurable, naming that hole.
+     pub fn resolve_centre_circles(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
+@@ -93,11 +93,25 @@ pub enum HoleFit {
+ }
+ 
+ impl Document {
+-    /// How the centres of `holes`, each found face-on in `view` as a pitch circle finds them, lie
+-    /// ([`HoleFit`]). `None` when the view or a hole isn't found so.
++    /// How the centres of `holes` lie in `view` ([`HoleFit`]). A line can also join projected
++    /// arc centres, but a pitch circle needs face-on holes. `None` for an unresolved pick.
+     pub fn hole_centres_fit(&self, model: &Model, drawing: &Drawing, view: u64, holes: &[ModelEdge]) -> Option<HoleFit> {
+         let basis = drawing.resolve_view(view).ok()?.basis;
+-        let found = find_holes(&mut Lookup::new(self, model), holes, &basis).ok()?;
++        let mut lookup = Lookup::new(self, model);
++        let Ok(found) = find_holes(&mut lookup, holes, &basis) else {
++            // A third mark on the line extends it. An off-line pick still needs a real pitch circle.
++            let mut flat = Vec::with_capacity(holes.len());
++            let mut tol = 0.0_f64;
++            for edge in holes {
++                let (_, centre, _) = lookup.mark_circle(edge, &basis).ok()?;
++                flat.push(basis.to_local(centre));
++                tol = tol.max(lookup.tolerance(edge).ok()?);
++            }
++            if spread_three(&flat, tol).is_some() {
++                return None;
++            }
++            return line_ends(&flat).map(HoleFit::Line);
++        };
+         let flat: Vec<Vec2> = found.holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
+         Some(match circle_through(&flat, found.tol) {
+             Ok(_) => HoleFit::Circle,
+@@ -117,7 +131,7 @@ struct Found {
+     tol: f64,
+ }
+ 
+-/// Finds each of `holes` face-on in the plane `basis`, as a centre mark does.
++/// Finds each of `holes` face-on in the plane `basis` for a pitch circle.
+ fn find_holes(lookup: &mut Lookup<'_>, holes: &[ModelEdge], basis: &Plane) -> std::result::Result<Found, Status> {
+     let mut found = Found { holes: Vec::with_capacity(holes.len()), exact: true, tol: 0.0 };
+     for edge in holes {
+diff --git a/crates/doc/src/drawing/centre_mark.rs b/crates/doc/src/drawing/centre_mark.rs
+index 664843d73f1730bbb63712a4caa123ed5b1dcb44..57d82bf39abf357c9be2de94947114d8f14d934a 100644
+--- a/crates/doc/src/drawing/centre_mark.rs
++++ b/crates/doc/src/drawing/centre_mark.rs
+@@ -84,7 +84,7 @@ pub struct Resolved {
+ }
+ 
+ impl Document {
+-    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions.
++    /// Resolve a named rim or open arc, including an oblique projection of the arc's centre.
+     pub fn resolve_centre_marks(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
+         let mut lookup = Lookup::new(self, model);
+         wanted
+@@ -92,7 +92,7 @@ impl Document {
+             .map(|id| {
+                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
+                 let basis = drawing.resolve_view(mark.view)?.basis;
+-                let found = lookup.whole_arc(&mark.edge, &basis).map(|(radius, points, exact)| (radius, points[0], exact));
++                let found = lookup.mark_circle(&mark.edge, &basis);
+                 Ok(match found {
+                     Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact },
+                     Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false },
+diff --git a/crates/doc/src/drawing/dimension.rs b/crates/doc/src/drawing/dimension.rs
+index 4c201a1dfa94cedaed3ad2bac97d294ae07cdc8c..2c2446c49513bc5c5bfaf205cffadc6db5a5c8fa 100644
+--- a/crates/doc/src/drawing/dimension.rs
++++ b/crates/doc/src/drawing/dimension.rs
+@@ -997,6 +997,19 @@ impl Document {
+         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+     }
+ 
++    /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
++    /// tool can mark. Read the placed curve directly: a hover need not name or mesh any edges.
++    pub fn can_mark_open_arc(&self, model: &Model, body: &str, index: usize, path: &[u64], basis: &Plane) -> bool {
++        let state = model.state();
++        let mut placed = state
++            .bodies
++            .iter()
++            .filter(|b| b.name == body && !b.body.is_mesh())
++            .filter_map(|b| self.body_frame_at(b, path).ok().map(|frame| (&b.body, frame)));
++        let Some((body, frame)) = placed.next() else { return false };
++        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis))
++    }
++
+     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
+     /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
+     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
+@@ -2369,13 +2382,30 @@ impl<'a> Lookup<'a> {
+     /// circles are listed, and none is chosen.
+     pub(super) fn whole_arc(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
+         let found = self.edges(edge)?;
++        self.face_on_arc(edge, basis, &found)
++    }
++
++    /// A mark needs only the model centre. It projects to the centre of the ellipse even if a
++    /// split leaves a piece too short to determine a circle from its stroke. Radial dimensions
++    /// and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
++    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, Vec3, bool), Status> {
++        let found = self.edges(edge)?;
++        if let Some(arc) = self.shared_circle(&found)
++            && open_arc_for_mark(&arc, &found.frame, basis)
++        {
++            return Ok((arc.radius, apply_point(&found.frame, arc.center), found.exact));
++        }
++        self.face_on_arc(edge, basis, &found).map(|(radius, points, exact)| (radius, points[0], exact))
++    }
++
++    fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
+         if !found.whole && one_circle(&found.pieces).is_none() {
+-            return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
++            return Err(Status::Ambiguous(edge_candidates(&edge.body, found)));
+         }
+         let length = |line: &[Vec3]| line.windows(2).map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b))).sum::<f64>();
+         let longest = found.pieces.iter().max_by(|a, b| length(&a.1).total_cmp(&length(&b.1)));
+         let not_found = || Status::lost(format!("edge `{}` no longer exists", edge.name));
+-        let (radius, points) = self.arc(edge, &found, longest.ok_or_else(not_found)?, basis)?;
++        let (radius, points) = self.arc(edge, found, longest.ok_or_else(not_found)?, basis)?;
+         Ok((radius, points, found.exact))
+     }
+ 
+@@ -2739,14 +2769,10 @@ impl<'a> Lookup<'a> {
+         }
+     }
+ 
+-    /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
+-    /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
+-    /// construction geometry finds a round edge's ([`as_circle`]).
+-    fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
+-        let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
+-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+-        let found = self.edges(&edge)?;
+-        let exact_centre = self.state.bodies.get(found.body).and_then(|body| {
++    /// The first piece's exact arc in the body's frame, only when every piece lies on
++    /// the same circle. Reversed pieces have opposite axes.
++    fn shared_circle(&self, found: &Edges) -> Option<EdgeCircle> {
++        self.state.bodies.get(found.body).and_then(|body| {
+             let (first, rest) = found.pieces.split_first()?;
+             let circle = edge_circle(&body.body, first.0)?;
+             let tol = surface_tolerance(body);
+@@ -2759,8 +2785,18 @@ impl<'a> Lookup<'a> {
+                         && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
+                 })
+             });
+-            same.then(|| apply_point(&found.frame, circle.center))
+-        });
++            same.then_some(circle)
++        })
++    }
++
++    /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
++    /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
++    /// construction geometry finds a round edge's ([`as_circle`]).
++    fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
++        let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
++        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
++        let found = self.edges(&edge)?;
++        let exact_centre = self.shared_circle(&found).map(|circle| apply_point(&found.frame, circle.center));
+         match exact_centre.or_else(|| one_circle(&found.pieces)) {
+             Some(centre) => Ok((centre, found.exact)),
+             None if found.whole => Err(Status::Unmeasurable(format!("edge `{name}` isn't a circle or an arc"))),
+@@ -3104,6 +3140,14 @@ const SAME_ANGLE: f64 = 1e-9;
+ /// pick already reads as a line on the sheet.
+ const EDGE_ON: f64 = 1e-6;
+ 
++/// An open arc may be foreshortened but must not collapse to a line. A full rim keeps
++/// the existing face-on rule, even if only part of it is visible.
++fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> bool {
++    let axis = apply_vector(frame, Vec3::from(arc.axis));
++    (SAME_ANGLE..TAU - SAME_ANGLE).contains(&arc.angle)
++        && solidcraft_kernel::direction_cosine(axis.into(), basis.normal().into()).is_some_and(|cosine| cosine.abs() > EDGE_ON)
++}
++
+ /// The longest arc of `sphere`'s contour on the view `seen` (both in `b`'s own frame) that lies on
+ /// `faces` of `b`: its start angle and its sweep, or `None` when none does. The contour is cut where
+ /// it crosses the faces' rim `rim` (the kernel's `outline_cuts`: one call for every rim edge, each
+diff --git a/crates/engine/src/cmd/drawing_centre_circle.rs b/crates/engine/src/cmd/drawing_centre_circle.rs
+index 27b6d5be922c143d6f9920d6eec37e17238470f0..337782490d4269b405a2f8303df0bd10bd209b41 100644
+--- a/crates/engine/src/cmd/drawing_centre_circle.rs
++++ b/crates/engine/src/cmd/drawing_centre_circle.rs
+@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
+         .in_drawing()
+         .contract(&ADD_CONTRACT)
+         .output(output_schema_for::<MadeResult>)
+-        .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
++        .params("view: saved view id; holes: 1 to 1024 face-on rim picks (one or two picks may also be open model arcs seen obliquely); overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
+ ];
+ 
+ fn add(s: &mut Session, p: &Value) -> Result<Value> {
+diff --git a/crates/engine/src/cmd/drawing_centre_mark_tests.rs b/crates/engine/src/cmd/drawing_centre_mark_tests.rs
+index 2f8d9d9814a57f532a7932e16e8cdbff821c22ab..4d6a47f64d45d85f434e742bfe2020ea5600a2ef 100644
+--- a/crates/engine/src/cmd/drawing_centre_mark_tests.rs
++++ b/crates/engine/src/cmd/drawing_centre_mark_tests.rs
+@@ -137,6 +137,66 @@ fn centre_mark_follows_a_rim_split_into_pieces_on_the_same_circle() {
+     assert!((resolved["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6);
+ }
+ 
++/// The slot removes the middle of the left semicircle. Each remaining arc still belongs to
++/// the cylinder at (30, 0, 20), even when its projection is only part of an ellipse.
++#[test]
++fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_on() {
++    let mut s = Session::default();
++    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
++    for x in [30, 50, 70] {
++        let cut = json!({"radius": 6, "height": 52, "base": [x, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
++        run(&mut s, "solid.cylinder", cut);
++    }
++    let slot = json!({"corner": [29, -1, 12], "length": 2, "width": 52, "height": 10, "operation": "cut", "targets": ["Plate"]});
++    run(&mut s, "solid.box", slot);
++    let state = s.model.state();
++    let plate = &state.body("Plate").unwrap().body;
++    let centre = |x| Vec3::new(x, 0.0, 20.0);
++    let rims = |x| {
++        (0..plate.edge_count())
++            .filter(|&i| solidcraft_kernel::edge_circle(plate, i).is_some_and(|arc| arc.center.dist(centre(x)) < 1e-7))
++            .collect::<Vec<_>>()
++    };
++    let split = rims(30.0);
++    assert_eq!(split.len(), 2);
++    let (middle, right) = (rims(50.0)[0], rims(70.0)[0]);
++    run(&mut s, "drawing.create", json!({}));
++    let mut view = |name: &str| {
++        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
++        ids::decode(reply["view"].as_str().unwrap()).unwrap()
++    };
++    let (front, iso, top) = (view("front"), view("iso"), view("top"));
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(iso), "set": {"rotation": 37}}));
++    let point = |p: &Value| Vec3::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap());
++    for left in split {
++        let picked = json!({"body": "Plate", "index": left});
++        let pair = run(&mut s, FROM_HOLES, circle_params(iso, &[left, right]));
++        let mark = run(&mut s, INSPECT, json!({"mark": pair["marks"][0]}));
++        assert!(point(&mark["centre"]).dist(centre(30.0)) < 1e-7, "{mark}");
++        assert!((mark["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{mark}");
++        let line = run(&mut s, "drawing.center_line.inspect", json!({"line": pair["lines"][0]}));
++        for (i, x) in [30.0, 70.0].into_iter().enumerate() {
++            assert!(point(&line["points"][i]).dist(centre(x)) < 1e-7, "{line}");
++        }
++        let drawing = s.drawing("test").unwrap();
++        let markable = |id| s.doc.can_mark_open_arc(&s.model, "Plate", left, &[], &drawing.resolve_view(id).unwrap().basis);
++        assert!(markable(front) && markable(iso) && !markable(top));
++        let edges = [left, middle, right].map(|index| {
++            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
++            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
++        });
++        let fit = s.doc.hole_centres_fit(&s.model, drawing, iso, &edges);
++        assert!(matches!(fit, Some(solidcraft_doc::drawing::centre_circle::HoleFit::Line([0, 2] | [2, 0]))));
++        let radial = |id| json!({"view": ids::encode(id), "kind": {"radial": {"edge": picked, "diameter": false}}});
++        let measured = run(&mut s, "drawing.dimension.add", radial(front));
++        assert!((measured["value"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{measured}");
++        let before = s.undo.len();
++        assert!(s.execute("drawing.dimension.add", &radial(iso)).is_err());
++        assert!(s.execute(ADD, &json!({"view": ids::encode(top), "edge": picked, "overshoot_mm": 2.0})).is_err());
++        assert_eq!(s.undo.len(), before);
++    }
++}
++
+ #[test]
+ fn refuses_straight_edge_and_invalid_overshoot_without_mutation() {
+     let (mut s, view, edge) = fixture();
+diff --git a/crates/ui-egui/src/drawing_workspace/centre_line.rs b/crates/ui-egui/src/drawing_workspace/centre_line.rs
+index ae60031669c2b1ad8d0cbb9ef77e93338fada30b..d2324a0f0c7609c70c78b0815bd974a3538be7d9 100644
+--- a/crates/ui-egui/src/drawing_workspace/centre_line.rs
++++ b/crates/ui-egui/src/drawing_workspace/centre_line.rs
+@@ -8,8 +8,8 @@
+ //! tool still in hand; with no set started, Finish puts the tool away. Apply and Enter keep a set
+ //! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
+ //! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
+-//! puts the tool away. One hole is the Center Mark tool's (#25430). A hole is a circle or an arc in
+-//! the model seen face on, picked and shaded with the drawing tools' shared pick ([`edge_pick`]).
++//! puts the tool away. One hole is the Center Mark tool's (#25430). Both tools pick face-on
++//! circles and open model arcs, including projected ones ([`super::centre_mark::markable`]).
+ use serde_json::{Map, Value, json};
+ use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
+ use solidcraft_engine::doc::{Document, expr::Kind, ids};
+@@ -18,7 +18,7 @@ use solidcraft_kernel::api::record::Vec2;
+ use solidcraft_ui_text::tr;
+ 
+ use super::close_panel;
+-use super::edge_pick::{self, Picked, Shape};
++use super::edge_pick::{self, Picked};
+ use crate::{
+     SolveApp,
+     drawing_sheet_page::{OnScreen, active_sheet},
+@@ -87,7 +87,7 @@ pub(crate) fn on_sheet(
+     }
+     if clicked {
+         match edge_pick::pick(app, sheet, point, band, true) {
+-            Ok(Some((view, hole))) if is_hole(app, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
++            Ok(Some((view, hole))) if super::centre_mark::markable(app, view, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
+             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
+             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
+             Err(error) => app.set_status(error, true),
+@@ -97,7 +97,7 @@ pub(crate) fn on_sheet(
+     // not in the set yet.
+     let view = draft.picks.as_ref().map(|picks| picks.view);
+     if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
+-        && is_hole(app, &hole)
++        && super::centre_mark::markable(app, on, &hole)
+         && view.is_none_or(|view| view == on)
+         && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
+     {
+@@ -109,13 +109,6 @@ pub(crate) fn on_sheet(
+     app.drawing_workspace.centre_line = Some(draft);
+ }
+ 
+-/// Whether a pick is a hole: a round edge seen face on with a centre in the model, as the Center
+-/// Mark tool asks. A curved face's round outline (a sphere's) is no edge, and a curve round only as
+-/// the view sees it has no centre ([`Picked::has_centre`]).
+-fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
+-    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
+-}
+-
+ /// A click on a hole of view `view` on sheet `sheet`: a hole of the set leaves it, any other joins
+ /// it, and the set on the sheet changes to match ([`change_set`]). Every hole is on the set's view:
+ /// a new set starts after Finish.
+diff --git a/crates/ui-egui/src/drawing_workspace/centre_mark.rs b/crates/ui-egui/src/drawing_workspace/centre_mark.rs
+index 7653b79258d1c628f9a8aa7835d602344efb8fec..0391e89a1f029529c550d08ba80a4017a706ad64 100644
+--- a/crates/ui-egui/src/drawing_workspace/centre_mark.rs
++++ b/crates/ui-egui/src/drawing_workspace/centre_mark.rs
+@@ -1,7 +1,7 @@
+ //! The Drawing workspace's Center Mark tool (#25430): a click on a circle or an arc in a view marks
+ //! its centre with `drawing.center_mark.add`, one undo step, with the automatic marks' overshoot
+ //! ([`CENTRE_MARK_OVERSHOOT_MM`]). It picks with the drawing tools' shared pick ([`edge_pick`]) and
+-//! shades only what it can mark: a round edge, not a line, an outline or an ellipse. The tool stays
++//! shades a round edge or an open model arc seen obliquely, never an outline. The tool stays
+ //! in hand for the next hole; Esc leaves it.
+ use serde_json::json;
+ use solidcraft_engine::doc::ids;
+@@ -11,7 +11,7 @@ use solidcraft_engine::render::VisualStyle;
+ use solidcraft_kernel::api::record::Vec2;
+ 
+ use super::close_panel;
+-use super::edge_pick::{self, Picked, Shape};
++use super::edge_pick::{self, Of, Picked, Shape};
+ use crate::{SolveApp, drawing_sheet_page::OnScreen};
+ 
+ /// The tool's card, as Detail View's (@Nathan-Dane on #25430 and #25431): one line on what a click
+@@ -38,13 +38,13 @@ pub(crate) fn on_sheet(
+ ) {
+     if clicked {
+         match edge_pick::pick(app, sheet, point, band, true) {
+-            Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
++            Ok(Some((view, edge))) if markable(app, view, &edge) => mark(app, view, &edge),
+             Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
+             Ok(None) => say_why_nothing(app, objects, point, band),
+             Err(error) => app.set_status(error, true),
+         }
+     }
+-    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(_, edge)| round(app, edge)) {
++    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(view, edge)| markable(app, *view, edge)) {
+         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
+     }
+ }
+@@ -70,10 +70,19 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
+     resolved.is_some_and(|resolved| resolved.visual_style.value == VisualStyle::Shaded)
+ }
+ 
+-/// Whether `edge` has a centre to mark: a circle or an arc in the model, not a line, an outline,
+-/// an ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
+-fn round(app: &SolveApp, edge: &Picked) -> bool {
+-    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app)
++/// Both centre tools can use the centre of an open model arc even when its stroke is
++/// foreshortened or reduced to a chord. Keep the stroke's actual shape for dimension picks.
++pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
++    let Of::Edge(index) = edge.of else { return false };
++    if matches!(edge.shape, Shape::Round(_)) {
++        return edge.has_centre(app);
++    }
++    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return false };
++    let Ok(resolved) = drawing.resolve_view(view) else { return false };
++    // A section's edge numbers belong to the cut body, and a broken view has several translations.
++    resolved.cut.is_none()
++        && resolved.breaks.is_none()
++        && app.session.doc.can_mark_open_arc(&app.session.model, &edge.body, index, &edge.path, &resolved.basis)
+ }
+ 
+ /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves

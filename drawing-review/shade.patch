@@ -1,0 +1,568 @@
+diff --git a/crates/engine/src/cmd/drawing_dimension_tests.rs b/crates/engine/src/cmd/drawing_dimension_tests.rs
+index 95217f9bebd6da9c452f904c9b9cd5b122c573fe..ee74c10841e7186eca49a489bd945d38fc573969 100644
+--- a/crates/engine/src/cmd/drawing_dimension_tests.rs
++++ b/crates/engine/src/cmd/drawing_dimension_tests.rs
+@@ -4942,8 +4942,8 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
+ 
+ /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
+ /// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
+-/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
+-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
++/// placement on a shaded full section still works. A saved aligned section, which cannot be
++/// drawn, refuses both placements without changing the drawing or its undo history.
+ #[test]
+ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
+     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
+@@ -4977,14 +4977,33 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
+     assert!(e.contains("not supported yet: an aligned section"), "{e}");
+     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+ 
+-    // A "shaded" full section view is not drawn yet either.
++    // Shading changes no dimension. The boss has radius 5, so both drag previews read diameter 10.
+     run(&mut s, "drawing.view.edit", json!({"view": sec, "set": {"visual_style": "shaded"}}));
+     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+-    for p in [
++    let drags = [
+         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "text_to_mm": [345.0, 163.0]}),
+         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "line_through_mm": [345.0, 145.0]}),
+-    ] {
+-        let e = refused_alike(&mut s, &p);
++    ];
++    for p in &drags {
++        let dry = previewed(&mut s, p);
++        reads(&dry, 10.0, "Ø10.00");
++    }
++    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
++
++    // A saved aligned cut can still be opened. Keep the same first leg and arrow side
++    // as the full section so the X-axis boss stays side-on for these dimension drags.
++    s.edit_drawing(EDIT, |d| {
++        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
++        let points = vec![Vec2::new(-10.0, 20.0), Vec2::new(50.0, 20.0), Vec2::new(50.0, 45.0)];
++        let v = d.views.iter_mut().find(|v| v.id == section).unwrap();
++        let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
++        *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
++        Ok(())
++    })
++    .unwrap();
++    let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
++    for p in &drags {
++        let e = refused_alike(&mut s, p);
+         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
+     }
+     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
+index 0a4457ace3f02cdf0bf07507d27a54172d422a25..664c063ca27e1074f1b6c5f7c46f09e9afeb5f3d 100644
+--- a/crates/engine/src/cmd/drawing_view.rs
++++ b/crates/engine/src/cmd/drawing_view.rs
+@@ -347,7 +347,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
+             "or line_mm: the same line drawn across the parent on its sheet, its points in paper mm (give one); ",
+             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side, away from the parent and still lined up with it, past the views in its way, 20 mm past each; with no clear place that way it stays at the first, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
+             "its scale and display settings follow its parent. Full, half and offset sections are supported so far; ",
+-            "aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
++            "aligned section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
+             "drawing.view.edit's set.line moves the cut, checked for kind and shape as a new line is, but kept when it misses the part: the view then shows its placeholder (provenance cut_away) until the line crosses the part again. One undo step; ",
+             "the design is unchanged.",
+         )),
+@@ -2999,7 +2999,10 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
+     staged.add_views([Arc::new(view.clone())]);
+     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
+     let resolved = staged.resolve_view(id).map_err(|e| bad(SECTION, e.to_string()))?;
+-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::cuts_nothing(s, &staged, id)) {
++    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved)
++        .or_else(|| crate::drawing_view::not_drawable_apart(&resolved))
++        .or_else(|| crate::drawing_view::cuts_nothing(s, &staged, id))
++    {
+         return Err(bad(SECTION, why));
+     }
+     if request.place.is_none() {
+diff --git a/crates/engine/src/cmd/drawing_view_tests.rs b/crates/engine/src/cmd/drawing_view_tests.rs
+index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..0d088ef11c8798ae619d1cc0faeba6cea257bfa5 100644
+--- a/crates/engine/src/cmd/drawing_view_tests.rs
++++ b/crates/engine/src/cmd/drawing_view_tests.rs
+@@ -4568,7 +4568,7 @@ fn section_of(
+ /// A section view lists and inspects as a section of its parent, follows its parent's settings and
+ /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
+ /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
+-/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
++/// an unsupported aligned section it has no layout and cannot be dragged.
+ #[test]
+ fn a_section_view_inspects_copies_and_draws() {
+     let (mut s, [front, ..]) = three_views();
+@@ -4625,7 +4625,7 @@ fn a_section_view_inspects_copies_and_draws() {
+     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
+     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
+     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
+-    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
++    // A change to shading retains the layout. An unsupported aligned section still has none.
+     let aligned = section_of(
+         &mut s,
+         front,
+@@ -4634,21 +4634,21 @@ fn a_section_view_inspects_copies_and_draws() {
+         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
+     );
+     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
+-    for undrawn in [cut, aligned] {
+-        s.edit_drawing(EDIT, |d| {
+-            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+-            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
+-            Ok(())
+-        })
+-        .unwrap();
+-        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+-        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+-        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+-        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+-        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+-        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+-        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+-    }
++    let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
++    assert_eq!(shaded["layout"], read["layout"]);
++    s.edit_drawing(EDIT, |d| {
++        let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
++        Arc::make_mut(&mut d.dimensions[at]).view = aligned;
++        Ok(())
++    })
++    .unwrap();
++    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
++    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
++    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
++    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
++    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
++    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
++    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+ }
+ 
+ /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
+@@ -4778,10 +4778,9 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
+     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
+ }
+ 
+-/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
+-/// draws its other views.
++/// A saved aligned section is still refused alongside a drawable shaded full section.
+ #[test]
+-fn other_sections_and_shaded_ones_wait() {
++fn a_shaded_section_draws_beside_an_aligned_section() {
+     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+     let (mut s, [front, ..]) = three_views();
+     let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
+@@ -4791,7 +4790,7 @@ fn other_sections_and_shaded_ones_wait() {
+     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
+     assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
+-    assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
++    assert_eq!(state(full)["status"], json!("drawn"), "{scene}");
+     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
+ }
+ 
+@@ -6540,9 +6539,8 @@ fn a_bad_cutting_line_is_refused() {
+     }
+ }
+ 
+-/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
+-/// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
+-/// failed view on the sheet that stops `drawing.export` (#19879).
++/// Refusing an aligned cut must leave the sheet exportable, both before and after
++/// the parent is shaded. Its shaded full section can be exported too (#19879).
+ #[test]
+ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
+     let mut s = block_drawing();
+@@ -6552,23 +6550,26 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
+         "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
+         "place": {"at": [300.0, 60.0]},
+     });
+-    let why = create_refused(&mut s, SECTION, params);
++    let why = create_refused(&mut s, SECTION, params.clone());
+     assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
+     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
+     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
+     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
+ 
+-    // A full section of a shaded parent would inherit the shaded style, which isn't cut yet either.
+     edit_view(&mut s, front, json!({"visual_style": "shaded"}));
+-    let shaded = create_refused(
++    let why = create_refused(&mut s, SECTION, params);
++    assert!(why.contains("not supported yet: an aligned section"), "{why}");
++    let (_, cut) = create(
+         &mut s,
+         SECTION,
+         json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"}}),
+     );
+-    assert!(shaded.contains(SECTION) && shaded.contains("not supported yet: a shaded section view"), "{shaded}");
++    assert_eq!(scene_entry(&mut s, cut).0, json!("drawn"));
+     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
+-    assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
+-    assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
++    let views = exported["views"].as_array().unwrap();
++    assert_eq!(views.len(), 2);
++    assert!(views.iter().all(|v| v["status"] == "drawn"));
++    assert_eq!(exported["svg"].as_str().unwrap().matches("<image").count(), 2);
+ }
+ 
+ /// A section view takes its letter as it is made, the next one free: A for the first, then B.
+diff --git a/crates/engine/src/drawing_picture.rs b/crates/engine/src/drawing_picture.rs
+index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..99af18c5d88da06f1263426427c826ec866a8a5a 100644
+--- a/crates/engine/src/drawing_picture.rs
++++ b/crates/engine/src/drawing_picture.rs
+@@ -17,10 +17,11 @@
+ 
+ use std::cell::{Cell, OnceCell};
+ use std::collections::{BTreeMap, BTreeSet};
++use std::sync::Arc;
+ 
+ use cad_values::Vec2;
+ use solidcraft_doc::drawing::Drawing;
+-use solidcraft_doc::ids;
++use solidcraft_doc::{ModelState, ids};
+ use solidcraft_geom::Aabb2;
+ use solidcraft_geom::drawing_view::ViewFrame;
+ use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
+@@ -30,7 +31,7 @@ use solidcraft_render::job::{
+ };
+ use solidcraft_render::{ProductScene, VisualStyle};
+ 
+-use crate::drawing_view::{DrawnView, ShownSet, Styles, Unmeasured};
++use crate::drawing_view::{DrawnView, Shown, ShownSet, Styles, Unmeasured};
+ use crate::params::bad;
+ use crate::{Result, Session};
+ 
+@@ -76,7 +77,11 @@ pub fn pictures(display: VisualStyle, reference: VisualStyle, hides_model: bool,
+ 
+ /// [`pictures`] for the bodies `set` holds, in its order.
+ pub fn view_parts(set: &ShownSet, styles: Styles) -> Vec<Vec<Part>> {
+-    let flags: Vec<bool> = set.bodies.iter().map(|b| b.reference).collect();
++    body_parts(&set.bodies, styles)
++}
++
++fn body_parts(bodies: &[Shown], styles: Styles) -> Vec<Vec<Part>> {
++    let flags: Vec<bool> = bodies.iter().map(|b| b.reference).collect();
+     pictures(styles.display, styles.reference, styles.reference_hides_model, &flags)
+ }
+ 
+@@ -98,9 +103,8 @@ pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<C
+ 
+ /// The bodies one picture draws, of those `chosen` holds with their `parts`: each by its place among
+ /// the bodies the design places ([`crate::drawing_view::Shown::index`]), with its role.
+-fn drawn_bodies(chosen: &ShownSet, parts: Vec<Part>, styles: Styles) -> Vec<(usize, BodyRole)> {
++fn drawn_bodies(chosen: &[Shown], parts: Vec<Part>, styles: Styles) -> Vec<(usize, BodyRole)> {
+     chosen
+-        .bodies
+         .iter()
+         .zip(parts)
+         .filter_map(|(body, part)| {
+@@ -123,35 +127,51 @@ fn ortho(frame: &ViewFrame) -> OrthoFrame {
+ }
+ 
+ /// One picture of a view: how it is placed, and the bodies it draws.
+-#[derive(Clone, Debug, PartialEq)]
++#[derive(Clone, Debug)]
+ pub(crate) struct ViewPicture {
++    /// A section uses its cut state rather than the sheet's uncut product.
++    pub(crate) section: Option<Arc<ProductScene>>,
+     pub(crate) view: u64,
+     pub(crate) frame: OrthoFrame,
+     /// The bodies it draws ([`drawn_bodies`]).
+     pub(crate) bodies: Vec<(usize, BodyRole)>,
+ }
+ 
+-/// View `id`'s pictures, resolved as `view` and centred on `centre`, by source, bottom first: of the
+-/// bodies it shows of `shown`, placed as its lines are ([`crate::drawing_view::measured`]), each with
+-/// the bodies it draws ([`drawn_bodies`]). None when it has nothing to measure, when it is a flat
+-/// pattern view or a section view (each draws only lines), or when its lines say why it isn't drawn
+-/// ([`crate::drawing_view::not_drawable_apart`]).
++/// The pictures of one view, bottom first. The page keeps the cut and frame
++/// that supplied its lines. A writer measures its own view in sheet coordinates.
+ pub(crate) fn view_pictures(
++    s: &Session,
+     shown: &std::result::Result<ShownSet, Unmeasured>,
+     id: u64,
+     view: &DrawnView,
+     centre: Vec2,
++    retained: Option<(&ModelState, &[Shown], &ViewFrame)>,
+ ) -> Result<Vec<(u64, ViewPicture)>> {
+-    if shown.is_err() || view.flat.is_some() || view.cut.is_some() || crate::drawing_view::not_drawable_apart(view).is_some() {
++    let styles = Styles::from(&view.view);
++    if !(styles.display.is_shaded() || styles.reference.is_shaded())
++        || view.flat.is_some()
++        || view.breaks.is_some()
++        || crate::drawing_view::not_cut_yet(view).is_some()
++        || crate::drawing_view::not_drawable_apart(view).is_some()
++    {
+         return Ok(Vec::new());
+     }
+-    let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
+-    let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
+-    let styles = Styles::from(&view.view);
+-    let pictures = view_parts(&chosen, styles);
++    let measured;
++    let (state, bodies, frame) = if let Some((state, bodies, frame)) = retained {
++        (state, bodies, ortho(frame))
++    } else {
++        let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
++        let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
++        measured = chosen;
++        (measured.state.as_ref(), measured.bodies.as_slice(), frame)
++    };
++    let pictures = body_parts(bodies, styles);
+     let count = pictures.len();
+-    let picture =
+-        |(i, parts): (usize, Vec<Part>)| (source(id, i, count), ViewPicture { view: id, frame, bodies: drawn_bodies(&chosen, parts, styles) });
++    let section = if view.cut.is_some() && count > 0 { Some(Arc::new(crate::product_scene::extract_state(s, state, |_| true)?)) } else { None };
++    let picture = |(i, parts): (usize, Vec<Part>)| {
++        let bodies = drawn_bodies(bodies, parts, styles);
++        (source(id, i, count), ViewPicture { view: id, frame, bodies, section: section.clone() })
++    };
+     Ok(pictures.into_iter().enumerate().map(picture).collect())
+ }
+ 
+@@ -253,7 +273,7 @@ impl<'a> ViewPictures<'a> {
+         let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
+         let shown = crate::drawing_view::shown(s);
+         for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
+-            for (source, picture) in view_pictures(&shown, id, &view, centre)? {
++            for (source, picture) in view_pictures(s, &shown, id, &view, centre, None)? {
+                 spent.entry(id).or_default();
+                 if pictures.insert(source, picture).is_some() {
+                     return Err(bad(CMD, format!("view {}: its picture's number is another's", ids::encode(id))));
+@@ -280,7 +300,10 @@ impl Pictures for ViewPictures<'_> {
+         let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
+         let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
+         let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
+-        let whole = self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
++        let whole = match picture.section.as_deref() {
++            Some(cut) => cut,
++            None => self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?,
++        };
+         let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
+         let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
+         spent.set(spent.get().saturating_add(rows.pixel_tests()));
+diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
+index b104113f19dee383dcc0ff9719895ddf294581df..7b673ea27b3647adcb8fdc6a7627af88d3dd7521 100644
+--- a/crates/engine/src/drawing_scene.rs
++++ b/crates/engine/src/drawing_scene.rs
+@@ -1473,6 +1473,9 @@ impl Drawn {
+ /// of it; nothing for a picture.
+ #[derive(Debug)]
+ struct Owners {
++    /// The bodies of a shaded section exactly as its lines saw them. Keep the state, not
++    /// baked colours, so an appearance edit can refresh a picture without new lines.
++    section_state: Option<Arc<ModelState>>,
+     bodies: Vec<Shown>,
+     items: Vec<Option<(usize, Source)>>,
+ }
+@@ -1836,7 +1839,8 @@ fn draw(
+             if group.records() > MAX_RECORDS {
+                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
+             }
+-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
++            let section_state = (view.cut.is_some() && (styles.display.is_shaded() || styles.reference.is_shaded())).then(|| set.state.clone());
++            let owners = Some(Arc::new(Owners { section_state, bodies: set.into_owned().bodies, items }));
+             Drawn {
+                 group: Some(Arc::new(group)),
+                 status: Status::Drawn,
+@@ -5633,6 +5637,8 @@ struct PictureJob {
+     ticket: PictureTicket,
+     /// Its view as it resolved when drawn.
+     resolved: DrawnView,
++    /// Shaded section lines and pixels must agree even when a part could not be cut.
++    section: Option<(Arc<Owners>, ViewFrame)>,
+     /// Its grid on the page, or the grid it has none on and why.
+     grid: std::result::Result<PixelGrid, (PixelGrid, String)>,
+     scene: std::result::Result<Arc<ProductScene>, String>,
+@@ -5665,15 +5671,17 @@ impl PictureJob {
+     /// Sets the picture up from the frame and the parts its lines were drawn by ([`view_pictures`],
+     /// centred on the view), within its view's pixel-test limit.
+     fn run(self) -> PictureDone {
+-        let PictureJob { copy, ticket, resolved, grid, scene, others, max_pixel_tests } = self;
++        let PictureJob { copy, ticket, resolved, section, grid, scene, others, max_pixel_tests } = self;
+         let started = grid.and_then(|grid| {
+             let fail = |why: String| (grid, why);
+             let scene = scene.map_err(fail)?;
+             let shown = crate::drawing_view::shown(&copy);
+-            let pictures = view_pictures(&shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
++            let retained = section.as_ref().and_then(|(owners, frame)| Some((owners.section_state.as_deref()?, owners.bodies.as_slice(), frame)));
++            let pictures = view_pictures(&copy, &shown, ticket.view, &resolved, Vec2::ZERO, retained).map_err(|e| fail(reason(e)))?;
+             let source = ticket.picture.source;
+             let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
+-            let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
++            let whole = wanted.section.as_deref().unwrap_or(&scene);
++            let mut rows = PictureRows::new(whole, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
+             let tests = rows.pixel_tests();
+             if others.saturating_add(tests) > max_pixel_tests {
+                 return Err(fail(over_budget(max_pixel_tests)));
+@@ -5691,6 +5699,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
+     let (view, picture, from) = waiting;
+     let entry = s.drawing_scenes.views.get(&view)?;
+     let resolved = entry.view.clone();
++    let section = entry.drawn.owners.as_ref().filter(|owners| owners.section_state.is_some()).cloned().zip(entry.drawn.frame);
+     let others = entry.pixels.iter().filter(|(source, p)| **source != picture.source && p.current(&from)).map(|(_, p)| p.tests).sum();
+     let max_pixel_tests = s.drawing_scenes.max_pixel_tests.unwrap_or(MAX_PICTURE_PIXEL_TESTS);
+     let grid = page_grid(&picture, from.dpi).map_err(|why| (no_pixels(&picture), why));
+@@ -5698,7 +5707,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
+     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+     s.drawing_scenes.requested = Some(request);
+     let ticket = PictureTicket { request, drawing: s.open_drawing?, revision: s.revision, state: state.clone(), view, picture, from };
+-    Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
++    Some(PictureJob { copy: designed(s), ticket, resolved, section, grid, scene, others, max_pixel_tests })
+ }
+ 
+ /// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model,
+diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..2ac82959b70f568262fb430a77d8cf62274598c3 100644
+--- a/crates/engine/src/drawing_scene_tests.rs
++++ b/crates/engine/src/drawing_scene_tests.rs
+@@ -1140,6 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
+     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
+     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+     let owners = Owners {
++        section_state: None,
+         bodies: vec![shown],
+         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+     };
+@@ -9489,15 +9490,67 @@ fn a_shaded_views_picture_is_drawn_a_band_a_step_and_handed_on_whole() {
+     assert!(!step(&mut s));
+ }
+ 
+-/// A shaded section view draws no picture while nothing cuts its bodies (#13046): the sheet page's
+-/// pictures and an export's leave it out, and its parent's picture is drawn.
++/// Keep z <= 10. The underside pocket at the centre reaches z=14, so the section
++/// sees through it but the uncut top would cover it. The pocket near x=15 stops
++/// at z=5, leaving a hidden edge under the opaque top of the cut block.
++#[test]
++fn a_shaded_section_uses_cut_pixels_and_inherits_its_parent_style() {
++    let mut s = Session::default();
++    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
++    for (x, width, height) in [(30, 40, 15), (10, 10, 6)] {
++        let p = json!({"corner": [x, 20, -1], "length": width, "width": 10, "height": height, "operation": "cut", "targets": ["Block"]});
++        run(&mut s, "solid.box", p);
++    }
++    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
++    run(&mut s, "drawing.create", json!({}));
++    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [180, 200], "visual_style": "shaded_visible"});
++    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
++    let line = json!({"kind": "full", "points": [[-5, 10], [105, 10]], "arrows": "right"});
++    let section = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [180, 80]}}));
++    let cut = ids::decode(section["view"].as_str().unwrap()).unwrap();
++    let sheet = s.drawing("test").unwrap().sheets[0].id;
++    for style in ["shaded_visible", "shaded_visible_hidden", "visible", "unlit_visible", "shaded"] {
++        run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"visual_style": style}}));
++        let page = settled(&mut s, sheet);
++        let group = page.scene.groups.iter().find(|g| g.object == cut && g.kind == ObjectKind::View).unwrap();
++        let dashed = group.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
++        assert_eq!(dashed, style == "shaded_visible_hidden", "{style}");
++        let d = s.drawing("test").unwrap().clone();
++        let pictures = crate::drawing_picture::ViewPictures::new(&s, &d, sheet).unwrap();
++        if style == "visible" {
++            assert!(page.pictures.is_empty() && !pictures.has(cut));
++            continue;
++        }
++        let picture = picture_of(&page, cut);
++        assert!(!picture.stale && picture.why.is_none(), "{style}");
++        let grid = picture.grid;
++        let rows = picture.rows.as_deref().unwrap();
++        let pixel = |x: usize| {
++            let i = (grid.height as usize / 2 * grid.width as usize + x) * 4;
++            &rows[i..i + 4]
++        };
++        assert_eq!(pixel(grid.width as usize / 2)[3], 0, "{style}: pocket exposed by the cut");
++        let solid = pixel(grid.width as usize / 8);
++        assert!(solid[3] == 255 && solid[2] > solid[0], "{style}: {solid:?}");
++        if style == "unlit_visible" {
++            assert_eq!(solid, &[37, 117, 214, 255]);
++        }
++        let all = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
++        let export = solidcraft_geom::paper::Pictures::rows(&pictures, cut, &grid, all).unwrap();
++        assert!(rows == export.as_slice(), "{style}: the page and the writer differ");
++    }
++}
++
++/// A saved cut that keeps nothing still has no picture, on the page or in an export.
++/// Its parent's picture is unaffected.
+ #[test]
+ fn an_uncut_section_view_draws_no_picture() {
+     use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
+     let mut d = (**s.drawing("test").unwrap()).clone();
+     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
+-    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
++    // Keep z <= -1, strictly outside the block at z=0..20.
++    let ends = vec![cad_values::Vec2::new(-60.0, -1.0), cad_values::Vec2::new(60.0, -1.0)];
+     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
+     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
+     let view = View {
+diff --git a/crates/engine/src/drawing_view.rs b/crates/engine/src/drawing_view.rs
+index ca20855fada839b1a899edd9e680b110db650e27..b647f7d10ca48c65312016a3327f2a6a70ee56d6 100644
+--- a/crates/engine/src/drawing_view.rs
++++ b/crates/engine/src/drawing_view.rs
+@@ -886,15 +886,9 @@ pub fn not_cut_yet_kind(kind: SectionKind) -> Option<&'static str> {
+     }
+ }
+ 
+-/// Why section view `view` can't be drawn yet, if it can't (#13046): full, half and offset sections'
+-/// lines are cut so far, and a shaded part's picture isn't. The sheet scene refuses it; its settings stay
+-/// editable. Pictures leave out every section view for now.
++/// Full, half and offset sections use the same cut for lines and shaded pictures.
+ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
+-    let kind = view.cut.as_ref()?.line.kind();
+-    if let Some(why) = not_cut_yet_kind(kind) {
+-        return Some(why);
+-    }
+-    (view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()).then_some("not supported yet: a shaded section view")
++    not_cut_yet_kind(view.cut.as_ref()?.line.kind())
+ }
+ 
+ /// Why section view `id` of `drawing` cuts nothing, if it doesn't (#19405): its cutting line, carried
+diff --git a/crates/engine/src/product_scene.rs b/crates/engine/src/product_scene.rs
+index e19ac150eb221d1e700863221c38c3738d7379b2..eef2848ba2fe63aeeb2a2d40aa88dcbd1d96028f 100644
+--- a/crates/engine/src/product_scene.rs
++++ b/crates/engine/src/product_scene.rs
+@@ -22,6 +22,15 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
+         return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
+     }
+     let world = s.world_state()?;
++    extract_state(s, &world, keep)
++}
++
++/// A drawing section supplies its cut bodies in world order. Resolve their appearances
++/// with exactly the same document and limits as the uncut product.
++pub(crate) fn extract_state(s: &Session, world: &solidcraft_doc::ModelState, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
++    if s.model.is_stale() {
++        return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
++    }
+     let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
+     for body in world.bodies.iter().filter(|b| keep(b)) {
+         if scene.meshes.len() >= MAX_PRODUCT_BODIES {
+diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+index a21b89da23e8ab6a970a23edefef872f68539a3e..7c92f90d575359e812917e8a4138457155291b9c 100644
+--- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
++++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+@@ -7358,12 +7358,25 @@ fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
+     let front = front["view"].as_str().unwrap().to_owned();
+     let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+     let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+-    // A shaded section can't be drawn yet: the section follows its parent's new style.
++    // A file can hold an aligned section, which cannot yet be drawn. A full section
++    // now follows its parent's shading without failing.
++    use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
++    use solidcraft_engine::doc::drawing::view::ViewKind;
++    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
++    h.app
++        .session
++        .edit_drawing("drawing.view.edit", |d| {
++            let points = vec![Vec2::new(50.0, -10.0), Vec2::new(50.0, 10.0), Vec2::new(70.0, 30.0)];
++            let v = d.views.iter_mut().find(|v| v.id == object).unwrap();
++            let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
++            *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
++            Ok(())
++        })
++        .unwrap();
+     h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
+     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+     settle(&mut h);
+     let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+-    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+     h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
+     h.frames(2);
+     let t = Tokens::get();

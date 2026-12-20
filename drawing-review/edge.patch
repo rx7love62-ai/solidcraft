@@ -1,0 +1,300 @@
+diff --git a/assets/locales/pending/drawing-section-tool.json b/assets/locales/pending/drawing-section-tool.json
+index d35329c35943d9bda8e0587d694352468b77f050..15de7dbde9198f180480078a47948f9a29cdb0c4 100644
+--- a/assets/locales/pending/drawing-section-tool.json
++++ b/assets/locales/pending/drawing-section-tool.json
+@@ -7,7 +7,7 @@
+     "ui.drawing_section.step_end": "Click where it ends. Shift keeps it horizontal or vertical.",
+     "ui.drawing_section.step_half_end": "Click where it ends. The line turns away from the way the section looks.",
+     "ui.drawing_section.step_side": "Click on the side of the line where the section goes.",
+-    "ui.drawing_section.step_start": "Click on or beside a view where the cutting line starts.",
++    "ui.drawing_section.step_start": "Click on or beside a view to start a cut, or Shift-click an existing straight line to use both ends.",
+     "ui.drawing_section.step_turn": "Click where the cutting line turns. Shift keeps it horizontal or vertical.",
+     "ui.drawing_section.title": "Section View"
+   },
+@@ -19,7 +19,7 @@
+     "ui.drawing_section.step_end": "انقر حيث ينتهي. يُبقيه Shift أفقيًا أو رأسيًا.",
+     "ui.drawing_section.step_half_end": "انقر حيث ينتهي. ينعطف الخط بعيدًا عن اتجاه نظر المقطع.",
+     "ui.drawing_section.step_side": "انقر على جانب الخط الذي يوضع فيه المقطع.",
+-    "ui.drawing_section.step_start": "انقر على مسقط أو بجانبه حيث يبدأ خط القطع.",
++    "ui.drawing_section.step_start": "انقر على مسقط أو بجانبه لبدء القطع، أو انقر مع الضغط على Shift على خط مستقيم موجود لاستخدام طرفيه.",
+     "ui.drawing_section.step_turn": "انقر حيث ينعطف خط القطع. يُبقيه Shift أفقيًا أو رأسيًا.",
+     "ui.drawing_section.title": "مسقط مقطعي"
+   },
+@@ -31,7 +31,7 @@
+     "ui.drawing_section.step_end": "Klicken Sie, wo sie endet. Umschalt hält sie waagerecht oder senkrecht.",
+     "ui.drawing_section.step_half_end": "Klicken Sie, wo sie endet. Die Linie knickt von der Blickrichtung des Schnitts weg ab.",
+     "ui.drawing_section.step_side": "Klicken Sie auf die Seite der Linie, auf die der Schnitt kommt.",
+-    "ui.drawing_section.step_start": "Klicken Sie auf oder neben eine Ansicht, wo die Schnittlinie beginnt.",
++    "ui.drawing_section.step_start": "Klicken Sie auf oder neben eine Ansicht, um den Schnitt zu beginnen. Umschalt-Klick auf eine Gerade übernimmt beide Endpunkte.",
+     "ui.drawing_section.step_turn": "Klicken Sie, wo die Schnittlinie abknickt. Shift hält sie waagerecht oder senkrecht.",
+     "ui.drawing_section.title": "Schnittansicht"
+   },
+@@ -43,7 +43,7 @@
+     "ui.drawing_section.step_end": "לחצו במקום שבו הוא מסתיים. Shift שומר אותו אופקי או אנכי.",
+     "ui.drawing_section.step_half_end": "לחצו היכן שהוא מסתיים. הקו פונה הרחק מכיוון המבט של החתך.",
+     "ui.drawing_section.step_side": "לחצו בצד הקו שבו ימוקם החתך.",
+-    "ui.drawing_section.step_start": "לחצו על מבט או לצידו במקום שבו קו החיתוך מתחיל.",
++    "ui.drawing_section.step_start": "לחצו על מבט או לידו כדי להתחיל חתך. לחיצה על קו ישר קיים תוך החזקת Shift תבחר את שני קצותיו.",
+     "ui.drawing_section.step_turn": "לחצו היכן שקו החיתוך פונה. Shift שומר אותו אופקי או אנכי.",
+     "ui.drawing_section.title": "מבט חתך"
+   },
+@@ -55,7 +55,7 @@
+     "ui.drawing_section.step_end": "終点をクリックします。Shift で水平または垂直に保ちます。",
+     "ui.drawing_section.step_half_end": "終わる位置をクリックします。線は断面の向きと反対側に曲がります。",
+     "ui.drawing_section.step_side": "断面図を置く側の線の横をクリックします。",
+-    "ui.drawing_section.step_start": "切断線の始点をビューの上かそばでクリックします。",
++    "ui.drawing_section.step_start": "ビュー上かその近くをクリックして切断線を描き始めます。既存の直線の両端を使うには、Shift キーを押しながら直線をクリックします。",
+     "ui.drawing_section.step_turn": "切断線が曲がる位置をクリックします。Shift で水平または垂直に保ちます。",
+     "ui.drawing_section.title": "断面図"
+   },
+@@ -67,7 +67,7 @@
+     "ui.drawing_section.step_end": "끝나는 곳을 클릭하세요. Shift를 누르면 수평 또는 수직으로 유지됩니다.",
+     "ui.drawing_section.step_half_end": "끝나는 곳을 클릭하세요. 선은 단면이 보는 방향의 반대쪽으로 꺾입니다.",
+     "ui.drawing_section.step_side": "단면도가 놓일 선의 쪽을 클릭하세요.",
+-    "ui.drawing_section.step_start": "절단선이 시작되는 뷰 위나 옆을 클릭하세요.",
++    "ui.drawing_section.step_start": "뷰 위나 옆을 클릭하여 절단선을 시작하세요. 기존 직선의 양 끝점을 사용하려면 Shift 키를 누른 채 직선을 클릭하세요.",
+     "ui.drawing_section.step_turn": "절단선이 꺾이는 곳을 클릭하세요. Shift를 누르면 수평 또는 수직을 유지합니다.",
+     "ui.drawing_section.title": "단면도"
+   },
+@@ -79,7 +79,7 @@
+     "ui.drawing_section.step_end": "Nhấp nơi nó kết thúc. Shift giữ nó nằm ngang hoặc thẳng đứng.",
+     "ui.drawing_section.step_half_end": "Nhấp vào nơi nó kết thúc. Đường rẽ ra xa hướng nhìn của mặt cắt.",
+     "ui.drawing_section.step_side": "Nhấp vào phía của đường nơi đặt hình cắt.",
+-    "ui.drawing_section.step_start": "Nhấp trên hoặc cạnh một hình chiếu, nơi đường cắt bắt đầu.",
++    "ui.drawing_section.step_start": "Nhấp vào hoặc bên cạnh hình chiếu để bắt đầu đường cắt. Giữ Shift và nhấp vào một đoạn thẳng có sẵn để dùng cả hai đầu mút.",
+     "ui.drawing_section.step_turn": "Nhấp vào nơi đường cắt rẽ. Shift giữ nó nằm ngang hoặc thẳng đứng.",
+     "ui.drawing_section.title": "Hình cắt"
+   },
+@@ -91,7 +91,7 @@
+     "ui.drawing_section.step_end": "单击终点。按住 Shift 保持水平或竖直。",
+     "ui.drawing_section.step_half_end": "单击结束的位置。剖切线向剖视方向的反侧转折。",
+     "ui.drawing_section.step_side": "在线的一侧单击，剖视图放在该侧。",
+-    "ui.drawing_section.step_start": "在视图上或其旁边单击剖切线的起点。",
++    "ui.drawing_section.step_start": "单击视图内或旁边的位置开始绘制剖切线。按住 Shift 键并单击已有直线即可使用其两个端点。",
+     "ui.drawing_section.step_turn": "单击剖切线转折的位置。按住 Shift 保持水平或竖直。",
+     "ui.drawing_section.title": "剖视图"
+   }
+diff --git a/crates/ui-egui/src/drawing_sheet_page.rs b/crates/ui-egui/src/drawing_sheet_page.rs
+index 39791010da8001bb78642117edcd0e9d8ab4ab60..4f848dcea3f118b05b23e51b763281d856d24902 100644
+--- a/crates/ui-egui/src/drawing_sheet_page.rs
++++ b/crates/ui-egui/src/drawing_sheet_page.rs
+@@ -129,7 +129,7 @@ const MAX_POINTS: usize = 1 << 22;
+ /// How far from a mark's true path its flattened lines may stray, in physical pixels.
+ const TOLERANCE_PX: f64 = 0.2;
+ /// How close the pointer must come to an object's box to be over it, in points.
+-const HOVER_BAND: f64 = 6.0;
++pub(crate) const HOVER_BAND: f64 = 6.0;
+ /// The paper's corner radius on screen, in points: very slight (D29).
+ const PAPER_CORNER: u8 = 4;
+ 
+diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+index a21b89da23e8ab6a970a23edefef872f68539a3e..082c505fbc20c3df5854208488f531a95d96ee99 100644
+--- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
++++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+@@ -522,6 +522,43 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
+     );
+ }
+ 
++/// An existing sheet sketch crosses the front view. Shift takes both ends, Esc drops
++/// the uncommitted line, and the next click chooses the side in one undoable step.
++#[test]
++fn shift_click_a_sheet_sketch_for_a_section_then_cancel_or_choose_the_side() {
++    use solidcraft_engine::doc::drawing::view::ViewKind;
++    let (mut h, front) = plate_sheet();
++    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
++    let sheet = active_sheet(&h.app).unwrap();
++    h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(sheet)})).unwrap();
++    h.app.run("sketch.line", json!({"points": [[100,180],[180,180]], "infer": false})).unwrap();
++    h.app.run("sketch.finish", json!({})).unwrap();
++    settle(&mut h);
++    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
++    for cancel in [true, false] {
++        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
++        h.frames(3);
++        h.step(&json!({"click": on_screen(140.0, 180.0), "shift": true})).unwrap();
++        assert_eq!(h.app.session.undo.len(), undo);
++        if cancel {
++            h.step(&json!({"key": "Escape"})).unwrap();
++            assert!(!crate::drawing_workspace::placing_section(&h.app));
++            assert_eq!(h.app.session.doc.to_json(), before);
++        }
++    }
++    click_paper(&mut h, 140.0, 230.0);
++    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
++    let view = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).unwrap();
++    assert!(drawing.view_centre(view.id).unwrap().y > 180.0);
++    assert_eq!(h.app.session.undo.len(), undo + 1);
++    assert!(!crate::drawing_workspace::placing_section(&h.app));
++    let after = h.app.session.doc.to_json();
++    h.app.run("edit.undo", json!({})).unwrap();
++    assert_eq!(h.app.session.doc.to_json(), before);
++    h.app.run("edit.redo", json!({})).unwrap();
++    assert_eq!(h.app.session.doc.to_json(), after);
++}
++
+ /// The click that makes a section or a detail view is the tool's own: it never also selects the view
+ /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
+ /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
+diff --git a/crates/ui-egui/src/drawing_workspace/section.rs b/crates/ui-egui/src/drawing_workspace/section.rs
+index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd20edd4da 100644
+--- a/crates/ui-egui/src/drawing_workspace/section.rs
++++ b/crates/ui-egui/src/drawing_workspace/section.rs
+@@ -1,4 +1,5 @@
+-//! The Section View tool (Drawing › Layout › Views › Section View, #19019): three clicks on the
++//! The Section View tool (Drawing › Layout › Views › Section View, #19019). Shift-clicking an
++//! existing straight line takes both ends at once. Drawing a new line takes three clicks on the
+ //! sheet. The first, on or beside a view, starts the cutting line and picks that view; the line
+ //! follows the pointer (Shift keeps it horizontal or vertical) and the second click ends it; the
+ //! third click, on one side of the line, says where the section goes. The arrows then look away from
+@@ -8,19 +9,20 @@
+ //! ends, held square to its first part; a half line turns away from its arrows, so the turn gives
+ //! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
+ 
++use cad_values::Seg2;
+ use egui::Stroke;
+ use serde_json::json;
+ use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+ use solidcraft_engine::doc::ids;
+-use solidcraft_engine::drawing_scene::SheetObject;
++use solidcraft_engine::drawing_scene::{self, SheetObject};
+ use solidcraft_engine::geom::cell::Projection;
+-use solidcraft_engine::geom::paper::ObjectKind;
++use solidcraft_engine::geom::paper::{Item, ObjectKind};
+ use solidcraft_engine::geom::prelude::*;
+ use solidcraft_kernel::api::record::Vec2;
+ use solidcraft_theme::Tokens;
+ 
+ use crate::SolveApp;
+-use crate::drawing_sheet_page::OnScreen;
++use crate::drawing_sheet_page::{HOVER_BAND, OnScreen};
+ use crate::ui_kit;
+ 
+ /// How far beside a view's boundary the line may start, in paper mm: a cutting line runs past the
+@@ -137,13 +139,83 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
+     }
+ }
+ 
++/// The same projected stroke a dimension would read. A dash or a break may split a
++/// straight stroke, so take its two extremes, never the bounding box of a curve.
++fn straight_ends(path: &[Seg2]) -> Option<[Vec2; 2]> {
++    let super::edge_pick::Shape::Straight([a, b]) = super::edge_pick::shape_of(path) else { return None };
++    (a.is_finite() && b.is_finite() && a.dist(b) >= LEAST_MM).then_some([a, b])
++}
++
++/// A model stroke (including a displayed hidden edge), sketch or centre annotation.
++/// Only the model picker can tell a projected edge from hatching and break marks.
++/// Look at the current sheet without drawing any missing views on the window thread.
++fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec2, band: f64) -> Option<(u64, [Vec2; 2])> {
++    if !point.is_finite() || !band.is_finite() || band <= 0.0 {
++        return None;
++    }
++    let shown = drawing_scene::extract(&mut app.session, sheet).ok()?;
++    let accepts = |id| parent.is_none_or(|wanted| id == wanted) && !shown.stale.contains(&id);
++    let mut best = None;
++    let mut near = band;
++    if let Some(hit) = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).ok()?
++        && accepts(hit.view)
++    {
++        near = hit.distance_mm;
++        best = straight_ends(&hit.path).map(|ends| (hit.view, ends));
++    }
++    let drawing = app.session.drawing("drawing.inspect").ok()?;
++    for group in &shown.scene.groups {
++        let id = group.object;
++        if !matches!(group.kind, ObjectKind::Sketch | ObjectKind::CentreLine | ObjectKind::CentreMark) {
++            continue;
++        }
++        let Some((index, distance)) = drawing_scene::nearest_stroke(&group.items, point, near) else { continue };
++        let owner = match group.kind {
++            ObjectKind::Sketch => {
++                let Some(sketch) = drawing.sheet_sketch(id).filter(|s| !s.format) else { continue };
++                if shown.stale_sketches.contains(&id) {
++                    continue;
++                }
++                // A sketch on the sheet has no view of its own.
++                sketch.owner.view().or(parent).or_else(|| view_near(&shown.objects, point))
++            }
++            // Automatic annotations carry the view's own id.
++            ObjectKind::CentreLine => Some(drawing.centre_lines.by_id(id).map_or(id, |line| line.view)),
++            ObjectKind::CentreMark => Some(drawing.centre_marks.by_id(id).map_or(id, |mark| mark.view)),
++            _ => continue,
++        };
++        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet))
++            && let Some(Item::Stroke { path, .. }) = group.items.get(index)
++        {
++            near = distance;
++            best = straight_ends(path).map(|ends| (owner, ends));
++        }
++    }
++    best
++}
++
+ /// The tool on the sheet, the pointer at `point`: its preview, and what a click does.
+ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
+     follow_sheet(app, sheet);
+     let mut draft = app.drawing_workspace.section.unwrap_or_default();
+     match (draft.start, draft.end) {
+         (None, _) => {
+-            if clicked {
++            if painter.ctx().input(|input| input.modifiers.shift) {
++                let band = HOVER_BAND / super::edge_pick::at_scale(at);
++                if let Some((view, [mut a, mut b])) = existing_line(app, sheet, draft.parent, point, band) {
++                    // On a half section the end nearest the click is the turn.
++                    if draft.half && point.dist(a) < point.dist(b) {
++                        std::mem::swap(&mut a, &mut b);
++                    }
++                    preview(painter, at, SectionKind::Full, &[a, b], None);
++                    if clicked {
++                        draft.start = Some((view, a));
++                        draft.end = Some(b);
++                    }
++                } else if clicked {
++                    app.set_status(tr!("ui.drawing_section.step_start"), true);
++                }
++            } else if clicked {
+                 match draft.parent.or_else(|| view_near(objects, point)) {
+                     Some(view) => draft.start = Some((view, point)),
+                     None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
+@@ -373,6 +445,42 @@ mod tests {
+         assert_eq!(h.app.drawing_workspace.section.map(|d| (d.start, d.sheet)), Some((None, Some(sheet + 1))));
+     }
+ 
++    #[test]
++    fn existing_section_line_uses_only_the_shown_pocket_edge_of_the_chosen_view() {
++        let mut h = Harness::new();
++        h.app.run("solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"})).unwrap();
++        // A recess in the back face. Its bottom edge is hidden in the front view.
++        let pocket = json!({"length":40,"width":10,"height":10,"corner":[30,40,5],"operation":"cut","targets":["Block"]});
++        h.app.run("solid.box", pocket).unwrap();
++        h.app.run("drawing.create", json!({})).unwrap();
++        let settings = json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150],"visual_style":"visible_hidden"});
++        let made = h.app.run("drawing.view.base", settings).unwrap();
++        let front = ids::decode(made["view"].as_str().unwrap()).unwrap();
++        let sheet = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
++        let point = Vec2::new(150.0, 145.0);
++        let settle = |h: &mut Harness| drawing_scene::line_at(&mut h.app.session, sheet, point, 0.25).unwrap();
++        assert!(settle(&mut h).is_some());
++        let (owner, [a, b]) = existing_line(&mut h.app, sheet, None, point, 0.25).unwrap();
++        assert_eq!(owner, front);
++        assert!((a.dist(b) - 40.0).abs() < 1e-6);
++        assert!((a.y - 145.0).abs() < 1e-6 && (b.y - 145.0).abs() < 1e-6);
++        assert!(existing_line(&mut h.app, sheet, Some(front + 1), point, 0.25).is_none());
++        assert!(existing_line(&mut h.app, sheet, Some(front), point + Vec2::new(0.0, 0.5), 0.25).is_none());
++        h.app.run("drawing.view.edit", json!({"view": made["view"], "set":{"visual_style":"visible"}})).unwrap();
++        assert!(settle(&mut h).is_none());
++        assert!(existing_line(&mut h.app, sheet, None, point, 0.25).is_none());
++    }
++
++    #[test]
++    fn a_section_line_rejects_curves_and_short_strokes() {
++        let a = Vec2::ZERO;
++        let b = Vec2::new(5.0, 0.0);
++        assert_eq!(straight_ends(&[Seg2::Line { a, b }]), Some([a, b]));
++        assert_eq!(straight_ends(&[Seg2::Line { a, b: a }]), None);
++        assert_eq!(straight_ends(&[Seg2::Line { a, b: Vec2::new(0.1, 0.0) }]), None);
++        assert_eq!(straight_ends(&[Seg2::Arc { center: a, radius: 5.0, start: 0.0, sweep: std::f64::consts::PI }]), None);
++    }
++
+     /// The arrows look away from the clicked side in third angle and towards it in first, whichever
+     /// way the line was drawn; Shift keeps the line along the nearer paper axis.
+     #[test]

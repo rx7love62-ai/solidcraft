@@ -1,0 +1,61 @@
+diff --git a/crates/engine/src/mesh_lines/scene.rs b/crates/engine/src/mesh_lines/scene.rs
+index fb8b4ebf620d77859615f32a5dec2fa95a1e0969..81639ebb579e697f27f43cd1a036c08a76366d7d 100644
+--- a/crates/engine/src/mesh_lines/scene.rs
++++ b/crates/engine/src/mesh_lines/scene.rs
+@@ -19,6 +19,20 @@ use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds,
+ 
+ const MAX_LINES: usize = 1_000_000;
+ const MAX_SEGMENTS: usize = 4_000_000;
++// The original cap remains the fallback for small machines and unknown memory.
++// On a 64-bit desktop set aside 2 GiB for other work first. Charge a conservative
++// 512 bytes per shared triangle and 128 per position for adjacency, welding,
++// boxes and sorting, against at most one eighth of the remaining physical memory.
++// Never scale with occurrence count. The per-placement node and work limits still apply.
++fn shared_triangle_limit(free: Option<u64>, positions: usize) -> usize {
++    if cfg!(target_arch = "wasm32") || usize::BITS < 64 {
++        return MAX_SHARED_TRIANGLES;
++    }
++    let Some(free) = free else { return MAX_SHARED_TRIANGLES };
++    let scratch = (free.saturating_sub(2 << 30) / 8).saturating_sub((positions as u64).saturating_mul(128));
++    (scratch / 512).clamp(MAX_SHARED_TRIANGLES as u64, 16_000_000) as usize
++}
++
+ const MAX_SHARED_TRIANGLES: usize = 2_000_000;
+ const VIEW_NODES_MIB: usize = 256;
+ const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
+@@ -609,8 +623,13 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
+     // Indexed input can have many triangles but very few positions. Bound adjacency/sort
+     // scratch space as well as the retained mesh bytes before starting parallel builders.
+     let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangle_count()));
+-    if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
+-        return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
++    let unique_triangles = unique_triangles.ok_or(Refused::MeshTriangles(MAX_SHARED_TRIANGLES))?;
++    if unique_triangles > MAX_SHARED_TRIANGLES {
++        let positions = scene.meshes.iter().fold(0usize, |n, m| n.saturating_add(m.positions.len()));
++        let limit = shared_triangle_limit(solidcraft_kernel::available_memory_bytes(), positions);
++        if unique_triangles > limit {
++            return Err(Refused::MeshTriangles(limit));
++        }
+     }
+     let progress = Stage::new("dxf_index", scene.meshes.len());
+     let found: &KeptIndex = kept;
+@@ -823,6 +842,19 @@ mod tests {
+     use super::*;
+     use cad_geom::det::DetMath;
+     use solidcraft_viewport::Camera;
++    #[test]
++    fn large_sheet_index_budget_accounts_for_positions_and_reserved_memory() {
++        assert_eq!(shared_triangle_limit(None, 0), MAX_SHARED_TRIANGLES);
++        assert_eq!(shared_triangle_limit(Some(2 << 30), 0), MAX_SHARED_TRIANGLES);
++        assert_eq!(shared_triangle_limit(Some(32 << 30), usize::MAX), MAX_SHARED_TRIANGLES);
++        let one_more = (2_u64 << 30) + 8 * (512 * (MAX_SHARED_TRIANGLES as u64 + 1) + 128 * 11);
++        assert_eq!(shared_triangle_limit(Some(one_more - 1), 11), MAX_SHARED_TRIANGLES);
++        if usize::BITS == 64 && !cfg!(target_arch = "wasm32") {
++            assert_eq!(shared_triangle_limit(Some(one_more), 11), MAX_SHARED_TRIANGLES + 1);
++            assert_eq!(shared_triangle_limit(Some(u64::MAX), 0), 16_000_000);
++        }
++    }
++
+     #[test]
+     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
+         let mut c = Coverage::default();

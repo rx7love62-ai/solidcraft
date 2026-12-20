@@ -1,0 +1,520 @@
+diff --git a/assets/locales/pending/drawing-uncut-warning.json b/assets/locales/pending/drawing-uncut-warning.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..a246a0b6bc243ea23cee9685b1a32072193a298e
+--- /dev/null
++++ b/assets/locales/pending/drawing-uncut-warning.json
+@@ -0,0 +1,26 @@
++{
++  "en": {
++    "ui.sheet_page.uncut_warning": "Warning — parts shown uncut ({count}) · {names}"
++  },
++  "ar": {
++    "ui.sheet_page.uncut_warning": "تحذير — أجزاء معروضة من دون قطع ({count}) · {names}"
++  },
++  "de": {
++    "ui.sheet_page.uncut_warning": "Warnung – ungeschnitten dargestellte Teile ({count}) · {names}"
++  },
++  "he": {
++    "ui.sheet_page.uncut_warning": "אזהרה — חלקים המוצגים ללא חיתוך ({count}) · {names}"
++  },
++  "ja": {
++    "ui.sheet_page.uncut_warning": "警告　切断できない部品 {count} 件を元の形で表示しています（{names}）"
++  },
++  "ko": {
++    "ui.sheet_page.uncut_warning": "경고 — 절단되지 않은 부품 {count}개를 원래 형상으로 표시합니다({names})"
++  },
++  "vi": {
++    "ui.sheet_page.uncut_warning": "Cảnh báo — các chi tiết hiển thị nguyên dạng, chưa cắt ({count}) · {names}"
++  },
++  "zh": {
++    "ui.sheet_page.uncut_warning": "警告　有 {count} 个零件未能剖切，按原形显示（{names}）"
++  }
++}
+diff --git a/crates/engine/src/cmd/drawing_check_tests.rs b/crates/engine/src/cmd/drawing_check_tests.rs
+index 4041ccc386980a9d1d093a2cbcd620dda5c50d44..fdea27f942f0063c4077b4b3f0b72e2e5e1efed3 100644
+--- a/crates/engine/src/cmd/drawing_check_tests.rs
++++ b/crates/engine/src/cmd/drawing_check_tests.rs
+@@ -514,6 +514,7 @@ fn each_status_gives_its_kind() {
+         assert!(finding.is_none_or(|f| !f.why.is_empty() && f.sheet == ids::encode(7) && f.object == dimension), "{status:?}");
+     }
+     let failed = ViewState {
++        uncut_bodies: None,
+         view: 9,
+         status: ViewStatus::Failed("too many lines".into()),
+         stats: None,
+@@ -524,10 +525,7 @@ fn each_status_gives_its_kind() {
+     };
+     let finding = view_finding(7, &failed).unwrap();
+     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
+-    assert!(
+-        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
+-            .is_none()
+-    );
++    assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed }).is_none());
+     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
+     let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
+     for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
+diff --git a/crates/engine/src/cmd/drawing_view_tests.rs b/crates/engine/src/cmd/drawing_view_tests.rs
+index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..92e92d82ec21629709947e70bcebf427d20f83c4 100644
+--- a/crates/engine/src/cmd/drawing_view_tests.rs
++++ b/crates/engine/src/cmd/drawing_view_tests.rs
+@@ -4764,6 +4764,15 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
+     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+     let (set, ..) = drawn_lines(&s, cut);
+     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
++    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
++    let drawing = s.drawing("test").unwrap();
++    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
++    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
++    let parts = view.uncut_bodies.as_deref().unwrap();
++    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
++    let why = view.why.as_deref().unwrap();
++    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
++    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+ }
+ 
+ /// A line that keeps none of the parts gives the placeholder, and says why.
+diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
+index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657728cf4c8 100644
+--- a/crates/engine/src/drawing_scene.rs
++++ b/crates/engine/src/drawing_scene.rs
+@@ -207,6 +207,8 @@ pub struct ViewState {
+     /// configuration row fails to build, and the joints or motion study its position names that are
+     /// gone ([`crate::drawing_view::state_reason`]).
+     pub why: Option<String>,
++    /// Skipped cuts in the model lines actually shown. The sheet page translates this warning.
++    pub uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
+     /// Its label, when it draws one ([`Drawing::label_text`]).
+     pub label: Option<LabelState>,
+     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
+@@ -1432,6 +1434,8 @@ struct Drawn {
+     owners: Option<Arc<Owners>>,
+     /// What it says beside its lines ([`ViewState::why`]).
+     why: Option<String>,
++    /// Keep the skipped cuts with their lines, including while a replacement is pending.
++    uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
+     /// A section view's hatching ([`ViewState::hatches`]).
+     hatches: Vec<HatchState>,
+     /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
+@@ -1670,7 +1674,12 @@ fn draw(
+     let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
+     let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
+     // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
++    let uncut_bodies = measured.as_ref().ok().and_then(|(set, ..)| set.uncut_bodies.clone());
+     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
++    let uncut = match (uncut, &uncut_bodies) {
++        (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
++        (why, _) => why,
++    };
+     // An offset section also says when it closed a step of its line.
+     let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
+         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+@@ -1687,6 +1696,7 @@ fn draw(
+         frame: None,
+         owners: None,
+         why: why.clone(),
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         chord_mm: None,
+         fonts: Vec::new(),
+@@ -1847,6 +1857,7 @@ fn draw(
+                 frame: Some(frame),
+                 owners,
+                 why: says,
++                uncut_bodies,
+                 hatches,
+                 chord_mm: Some(request.chord_mm),
+                 fonts: Vec::new(),
+@@ -2177,6 +2188,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
+         frame: None,
+         owners: None,
+         why: None,
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         chord_mm: None,
+         fonts: Vec::new(),
+@@ -2214,6 +2226,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
+         frame: Some(frame),
+         owners: None,
+         why: None,
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         chord_mm: Some(CHORD_MM),
+         fonts,
+@@ -3424,6 +3437,7 @@ fn assemble<D: Borrow<Drawn>>(
+             status,
+             stats: drawn.stats,
+             why: drawn.why.clone(),
++            uncut_bodies: drawn.uncut_bodies.clone(),
+             label: None,
+             hatches: drawn.hatches.clone(),
+             records,
+diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..59447df4873d65ecb95d7609e57580a937719289 100644
+--- a/crates/engine/src/drawing_scene_tests.rs
++++ b/crates/engine/src/drawing_scene_tests.rs
+@@ -1144,6 +1144,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
+         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+     };
+     let drawn = Drawn {
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
+         status: Status::Drawn,
+@@ -2939,6 +2940,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
+         let path = (0..n).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
+         let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
+         Drawn {
++            uncut_bodies: None,
+             hatches: Vec::new(),
+             group: Some(Arc::new(Group { object: n as u64, kind: ObjectKind::View, items })),
+             status: Status::Drawn,
+@@ -3336,6 +3338,7 @@ fn a_views_box_is_what_it_draws() {
+     let moved_to = [105.0, 107.0];
+     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
+         let drawn = Drawn {
++            uncut_bodies: None,
+             hatches: Vec::new(),
+             group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
+             status: Status::Drawn,
+@@ -3590,6 +3593,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
+     std::mem::replace(
+         &mut entry.drawn,
+         Drawn {
++            uncut_bodies: None,
+             group: Some(Arc::new(group)),
+             status: Status::Drawn,
+             stats: None,
+@@ -3964,6 +3968,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
+     let record = sheet_of(&d, sheet).unwrap();
+     let group = |items| Group { object: front, kind: ObjectKind::View, items };
+     let view = Drawn {
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         group: Some(Arc::new(group(Vec::new()))),
+         status: Status::Drawn,
+@@ -4019,6 +4024,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
+     let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+     let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
+     let view = |id, items| Drawn {
++        uncut_bodies: None,
+         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
+         status: Status::Drawn,
+         stats: None,
+@@ -4142,6 +4148,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
+     };
+     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+     let view = Drawn {
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
+         status: Status::Drawn,
+@@ -7920,6 +7927,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
+     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
+     let view = Drawn {
++        uncut_bodies: None,
+         group,
+         status: Status::Drawn,
+         stats: None,
+@@ -8097,6 +8105,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
+     let lines = record.border.as_ref().unwrap().layout(&record.sheet).unwrap().paper(sheet);
+     let left = MAX_RECORDS - lines.iter().map(Group::records).sum::<usize>();
+     let view = Drawn {
++        uncut_bodies: None,
+         hatches: Vec::new(),
+         group: Some(Arc::new(group(10, ObjectKind::View, left - 12))),
+         status: Status::Drawn,
+@@ -11373,6 +11382,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
+             (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
+         let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
+         Drawn {
++            uncut_bodies: None,
+             group: Some(Arc::new(group)),
+             status: Status::Drawn,
+             stats: None,
+diff --git a/crates/engine/src/drawing_view.rs b/crates/engine/src/drawing_view.rs
+index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c469ca620 100644
+--- a/crates/engine/src/drawing_view.rs
++++ b/crates/engine/src/drawing_view.rs
+@@ -185,6 +185,8 @@ pub struct ShownSet {
+     pub bodies: Vec<Shown>,
+     /// In a section view, which of its parts it draws uncut, and why ([`measured`]).
+     pub uncut: Option<String>,
++    /// The same skipped occurrences, for a translated warning beside the view.
++    pub(crate) uncut_bodies: Option<Arc<UncutBodies>>,
+     /// In an offset section view, that a step of its line was closed, and which
+     /// ([`ModelBody::section_note`]): a closed step is never silent.
+     pub closed: Option<String>,
+@@ -195,6 +197,48 @@ pub struct ShownSet {
+     section_edges: BTreeMap<usize, SectionEdges>,
+ }
+ 
++/// A section's skipped placements. The total counts occurrences, even when several
++/// share the same definition. Keep only a few example names for the sheet.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct UncutBodies {
++    pub count: usize,
++    pub names: String,
++}
++
++#[derive(Default)]
++struct UncutNames<'a>(Vec<(&'a str, usize)>);
++
++impl<'a> UncutNames<'a> {
++    fn add(&mut self, name: &'a str) {
++        if let Some((_, n)) = self.0.iter_mut().find(|(seen, _)| *seen == name) {
++            *n += 1;
++        } else if self.0.len() < 3 {
++            self.0.push((name, 1));
++        }
++    }
++
++    fn summary(self, count: usize) -> Option<Arc<UncutBodies>> {
++        if count == 0 {
++            return None;
++        }
++        let mut names = Vec::new();
++        let mut shown = 0;
++        for (name, copies) in self.0 {
++            let mut chars = name.chars().filter(|c| !c.is_control());
++            let mut label: String = chars.by_ref().take(32).collect();
++            if label.trim().is_empty() || chars.next().is_some() {
++                label.push('…');
++            }
++            names.push(if copies > 1 { format!("{label} ×{copies}") } else { label });
++            shown += copies;
++        }
++        if shown < count {
++            names.push("…".into());
++        }
++        Some(Arc::new(UncutBodies { count, names: names.join(", ") }))
++    }
++}
++
+ /// Edges of a section that draw differently from edges of a plain model view.
+ #[derive(Clone, Default)]
+ struct SectionEdges {
+@@ -824,7 +868,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
+     if bodies.is_empty() {
+         Err(Unmeasured::NoBodies)
+     } else {
+-        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
++        Ok(ShownSet { state, bodies, uncut: None, uncut_bodies: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
+     }
+ }
+ 
+@@ -1091,6 +1135,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
+     let mut state = ModelState::clone(&set.state);
+     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
++    let mut uncut_names = UncutNames::default();
+     let mut cut_bodies = BTreeMap::new();
+     let to_cut: Vec<&ModelBody> = match &planes {
+         Ok(_) => set.bodies.iter().filter(|s| !s.reference).filter_map(|s| set.body(s)).filter(|b| !b.body.is_mesh()).collect(),
+@@ -1171,6 +1216,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+         }
+         if body.body.is_mesh() {
+             meshes += 1;
++            uncut_names.add(&shown.body);
+             bodies.push(shown.clone());
+             continue;
+         }
+@@ -1197,6 +1243,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+             SectionCut::Away => {}
+             SectionCut::Failed(why) => {
+                 failed += 1;
++                uncut_names.add(&shown.body);
+                 why_failed.get_or_insert(why);
+                 bodies.push(shown.clone());
+             }
+@@ -1206,13 +1253,14 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+         return Err(Unmeasured::CutAway);
+     }
+     let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
++    let uncut_bodies = uncut_names.summary(meshes + failed);
+     let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
+     let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
+     let uncut = match (meshes, failed) {
+         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
+         (meshes, failed) => meshes.or(failed),
+     };
+-    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
++    Ok((ShownSet { state: Arc::new(state), bodies, uncut, uncut_bodies, closed, cut: cut_bodies, section_edges }, cuts))
+ }
+ 
+ /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
+@@ -1626,6 +1674,36 @@ mod tests {
+         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
+         assert!(result.cut.is_empty());
+         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
++        let summary = result.uncut_bodies.as_deref().unwrap();
++        assert_eq!((summary.count, summary.names.as_str()), (4, "Block 0, Block 1, Block 2, …"));
++        assert_eq!(result.bodies, set.bodies);
++        for shown in &result.bodies {
++            assert!(result.body(shown).unwrap().body.same(&set.body(shown).unwrap().body));
++        }
++
++        // Both occurrences of a single definition remain whole. The name on the
++        // sheet belongs to the part, not either occurrence's generated world name.
++        let (assembly, _) = crate::drawing_scene::tests::two_cubes();
++        let copies = shown(&assembly).unwrap();
++        let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&copies, &cut)).unwrap();
++        let summary = result.uncut_bodies.as_deref().unwrap();
++        assert_eq!((summary.count, summary.names.as_str()), (2, "Cube ×2"));
++        assert_eq!(result.bodies, copies.bodies);
++    }
++
++    /// The same part at two placements counts twice, including a later copy after the
++    /// examples have filled up. A long name is shortened only for display.
++    #[test]
++    fn uncut_warning_counts_placements_and_bounds_the_names() {
++        let mut names = UncutNames::default();
++        let long = "長".repeat(50);
++        for name in ["Pin", "Cover\n", &long, "Omitted", "Pin"] {
++            names.add(name);
++        }
++        let summary = names.summary(5).unwrap();
++        assert_eq!(summary.count, 5);
++        assert_eq!(summary.names, format!("Pin ×2, Cover, {}…, …", "長".repeat(32)));
++        assert!(UncutNames::default().summary(0).is_none());
+     }
+ 
+     /// A half section keeps three quarters (#13046). On the front view (paper x is model X, paper y
+diff --git a/crates/engine/src/drawing_view_hatch.rs b/crates/engine/src/drawing_view_hatch.rs
+index a8928840e55c0810f7f487167b090ca6bdae8ca9..eb4c4ba3c1e20210d33a55f2a9507f7c699c33c9 100644
+--- a/crates/engine/src/drawing_view_hatch.rs
++++ b/crates/engine/src/drawing_view_hatch.rs
+@@ -797,7 +797,8 @@ mod tests {
+         let mut state = ModelState::default();
+         state.bodies = model_bodies;
+         let state = Arc::new(state);
+-        let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
++        let set =
++            ShownSet { state, bodies: shown_bodies, uncut: None, uncut_bodies: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
+         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
+ 
+         let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
+diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..ebbcd019d7c9eacc409a8ba6b75cf0342c7fd55c 100644
+--- a/crates/engine/src/drawing_view_lines.rs
++++ b/crates/engine/src/drawing_view_lines.rs
+@@ -1172,6 +1172,7 @@ mod tests {
+             state: both.state.clone(),
+             bodies: both.bodies[1..].to_vec(),
+             uncut: None,
++            uncut_bodies: None,
+             closed: None,
+             cut: Default::default(),
+             section_edges: Default::default(),
+diff --git a/crates/ui-egui/src/drawing_sheet_page.rs b/crates/ui-egui/src/drawing_sheet_page.rs
+index 39791010da8001bb78642117edcd0e9d8ab4ab60..2c8fabb3e90df517f136f4f0ac02039cc6a60854 100644
+--- a/crates/ui-egui/src/drawing_sheet_page.rs
++++ b/crates/ui-egui/src/drawing_sheet_page.rs
+@@ -1195,7 +1195,12 @@ fn view_states(
+     let mut said = Vec::new();
+     for state in views {
+         let out_of_date = stale.contains(&state.view);
+-        let words = words(&state.status, out_of_date);
++        let mut words = words(&state.status, out_of_date);
++        if let Status::Drawn = &state.status
++            && let Some(parts) = &state.uncut_bodies
++        {
++            words.push(tr!("ui.sheet_page.uncut_warning", count = &parts.count.to_string(), names = &parts.names));
++        }
+         let colour = match &state.status {
+             Status::Drawn => t.warning,
+             Status::Placeholder(_) => t.text_dim,
+@@ -1212,6 +1217,18 @@ fn view_states(
+             continue;
+         }
+         let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm));
++        if matches!(state.status, Status::Drawn) && !out_of_date {
++            // The section is current. Keep the warning above its title, without D26's
++            // dashed Needs update outline. A cutting-line label has a boundary of its own.
++            if r.intersects(painter.clip_rect()) {
++                let mut visible = r.intersect(painter.clip_rect());
++                for label in objects.iter().filter(|o| o.kind == ObjectKind::ViewLabel && o.object == state.view && o.boundary_mm.is_none()) {
++                    visible.min.y = visible.min.y.min(at.rect(&label.bounds_mm).top() - t.space_4);
++                }
++                said.push((visible, words.join(" · "), colour, state.view));
++            }
++            continue;
++        }
+         let stroke = Stroke::new(t.space_2 * 0.75, colour);
+         let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+         match &state.status {
+@@ -1237,8 +1254,14 @@ fn view_states(
+ /// A view's state in words on a chip above its box `r`, for every state alike.
+ fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
+     let t = Tokens::get();
+-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
+-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
++    let clip = painter.clip_rect().shrink(t.space_4);
++    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(32.0));
++    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
++    if r.intersects(painter.clip_rect()) {
++        // Even zoomed into the section, keep the names within the visible sheet area.
++        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
++        at.y = at.y.max(clip.top());
++    }
+     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
+     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
+     painter.galley(at, galley, colour);
+diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+index a21b89da23e8ab6a970a23edefef872f68539a3e..3ad278be20c094591dfe0526402d5c98c8acc17c 100644
+--- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
++++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+@@ -6904,6 +6904,52 @@ fn a_views_state_is_in_words() {
+     assert!(words(&Status::Drawn, false).is_empty());
+ }
+ 
++/// The section is current even though two pins stayed whole. Its warning is painted
++/// on screen, stays beside Needs update, and never replaces a drawing failure.
++#[test]
++fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
++    use solidcraft_engine::drawing_view::UncutBodies;
++    let ctx = egui::Context::default();
++    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
++    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
++    let mut view = drawing_scene::ViewState {
++        view: 7,
++        status: Status::Drawn,
++        stats: None,
++        why: None,
++        uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
++        label: None,
++        hatches: Vec::new(),
++        records: None,
++    };
++    let paint = |state: &drawing_scene::ViewState, stale: &[u64]| {
++        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
++        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
++        let out = frame_on(&ctx, input, |ui| {
++            let (_, labels) = view_states(ui.painter(), &OnScreen::for_test(), std::slice::from_ref(state), stale, &objects);
++            for (rect, text, colour, id) in labels {
++                say(ui.painter(), rect, text, colour, id);
++            }
++        });
++        for shape in &out.shapes {
++            if let egui::Shape::Text(text) = &shape.shape {
++                assert!(canvas.contains(text.pos), "the section extends off screen, but its words must be visible");
++            }
++        }
++        texts(&out.shapes).join(" ")
++    };
++    let current = paint(&view, &[]);
++    assert!(current.contains("2") && current.contains("Pin ×2") && !current.contains("Needs update"), "{current}");
++    let stale = paint(&view, &[7]);
++    assert!(stale.contains("Needs update") && stale.contains("Pin ×2"), "{stale}");
++    view.status = Status::Failed("too many lines".into());
++    let failed = paint(&view, &[]);
++    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
++    view.status = Status::Drawn;
++    view.uncut_bodies = None;
++    assert!(paint(&view, &[]).is_empty());
++}
++
+ /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
+ /// sheet page is empty; outside Drawing there is none either.
+ #[test]

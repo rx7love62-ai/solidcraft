@@ -1,0 +1,172 @@
+diff --git a/crates/ui-egui/src/drawing_sheet_page.rs b/crates/ui-egui/src/drawing_sheet_page.rs
+index 39791010da8001bb78642117edcd0e9d8ab4ab60..05c237b2834e12f99f84ddc864a9355a008d4ce7 100644
+--- a/crates/ui-egui/src/drawing_sheet_page.rs
++++ b/crates/ui-egui/src/drawing_sheet_page.rs
+@@ -517,6 +517,9 @@ pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
+ /// Fit Sheet: the sheet is framed again on the next frame.
+ pub fn fit(app: &mut SolveApp) {
+     app.drawing_workspace.page.fitted = None;
++    // Discard the previous wheel gesture's smoothing tail. Shared navigation still
++    // applies fresh wheel events and restores the user's smoothing choice at idle.
++    app.viewport.wheel_zoom_raw_until_idle = true;
+ }
+ 
+ /// Clear the selected view or cancel its drag.
+diff --git a/crates/ui-egui/src/drawing_sheet_page/view_tools.rs b/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
+index 1528a62fa701a10c81396f1f733499ed3cda2735..fcf1f641393371cf54d3a264e37ac8b99ad5be27 100644
+--- a/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
++++ b/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
+@@ -92,6 +92,13 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
+     Some((view_at(objects, pointer, at)?, pointer))
+ }
+ 
++// A mapped left drag has the same precedence as the Pan and Zoom tools. Orbit
++// can stay latched after leaving Design and must not suppress sheet edits.
++fn camera_drag(app: &SolveApp) -> bool {
++    use crate::viewport::NavMode;
++    [app.viewport.nav, app.viewport.primary_nav].into_iter().any(|mode| matches!(mode, Some(NavMode::Pan | NavMode::Zoom)))
++}
++
+ pub(super) fn owns_drag(
+     app: &SolveApp,
+     response: &egui::Response,
+@@ -105,7 +112,7 @@ pub(super) fn owns_drag(
+     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
+     // dimension text does; a view does not.
+     let tool = drawing_workspace::placing_dimension(app);
+-    !matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom))
++    !camera_drag(app)
+         && !drawing_workspace::placing_view(app)
+         && !drawing_workspace::placing_note(app)
+         && !drawing_workspace::placing_balloon(app)
+@@ -359,7 +366,7 @@ impl Canvas<'_> {
+             crate::tool_modifiers::selection_click(crate::tool_modifiers::Held::from_modifiers(mods), app.preferences.selection_shift_add_only);
+         // The Dimension tool leaves what is placed on the sheet draggable, as the sketch's does.
+         let tool = placing && drawing_workspace::placing_dimension(app);
+-        let navigating = matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom));
++        let navigating = camera_drag(app);
+         if navigating {
+             state.drag = None;
+             state.region = None;
+diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+index a21b89da23e8ab6a970a23edefef872f68539a3e..179579813214540882fc7323143f5a8afea4b57e 100644
+--- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
++++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
+@@ -4718,6 +4718,87 @@ fn pan_moves_the_sheet_and_leaves_the_design_camera() {
+     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
+ }
+ 
++#[test]
++fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
++    use crate::prefs::{NavButton, nav_mode};
++    use crate::viewport::NavMode;
++    let (mut h, front) = plate_sheet();
++    let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
++    h.app.preferences.nav = "solidworks".into();
++    h.app.preferences.nav_button_map.clear();
++    assert_eq!(nav_mode(&h.app, NavButton::Middle, egui::Modifiers::NONE), Some(NavMode::Orbit));
++    for (button, binding, shift, expect) in [
++        ("middle", None, false, "pan"),
++        ("middle", Some("pan"), false, "pan"),
++        ("middle", Some("none"), false, "none"),
++        ("middle", Some("shift+pan"), false, "none"),
++        ("middle", Some("shift+pan"), true, "pan"),
++        ("left", Some("pan"), false, "pan"),
++        ("left", Some("zoom"), false, "zoom"),
++        ("middle", Some("zoom"), false, "zoom"),
++    ] {
++        h.app.preferences.nav_button_map.clear();
++        if let Some(binding) = binding {
++            h.app.preferences.nav_button_map.insert(button.to_owned(), binding.to_owned());
++        }
++        h.call("ui.view", json!({"view": "fit"}));
++        h.frames(4);
++        let from = view_edge(&mut h, &front);
++        let before = crate::scenario::rect_of("sheet:paper").unwrap();
++        let drag = json!({"x0":from.x,"y0":from.y,"x1":from.x+80.0,"y1":from.y+40.0,"button":button,"shift":shift,"steps":8});
++        assert_eq!(h.call("ui.drag", drag)["ok"], true);
++        h.frames(2);
++        let after = crate::scenario::rect_of("sheet:paper").unwrap();
++        if expect == "zoom" {
++            assert!((after.width() - before.width()).abs() > 1.0, "custom zoom");
++        } else {
++            let moved = after.min - before.min;
++            let target = if expect == "pan" { vec2(80.0, 40.0) } else { egui::Vec2::ZERO };
++            assert!((moved - target).length() < 2.0, "{button} {binding:?} shift={shift}: {moved:?}");
++            assert!((after.width() - before.width()).abs() < 1e-3);
++        }
++        assert_eq!(h.app.cam, cam);
++        assert_eq!(h.app.session.doc.to_json(), doc);
++        assert_eq!(h.app.session.undo.len(), undo);
++    }
++}
++
++#[test]
++fn fit_sheet_stops_the_last_wheel_gesture_and_accepts_the_next_one() {
++    let (mut h, _) = plate_sheet();
++    h.app.preferences.smooth_wheel_zoom = true;
++    let paper = || crate::scenario::rect_of("sheet:paper").unwrap();
++    let fitted = paper();
++    // Zoom away from the centre so residual scroll would shift the origin as well as the scale.
++    let at = fitted.center() + vec2(40.0, 30.0);
++    h.frame_with(vec![egui::Event::PointerMoved(at)]);
++    let wheel = |h: &mut Harness, lines: f32| {
++        h.frame_with(vec![egui::Event::MouseWheel {
++            source: egui::MouseWheelSource::Unknown,
++            unit: egui::MouseWheelUnit::Line,
++            delta: vec2(0.0, lines),
++            modifiers: egui::Modifiers::NONE,
++            phase: egui::TouchPhase::Move,
++        }]);
++    };
++    for _ in 0..4 {
++        wheel(&mut h, 3.0);
++    }
++    assert!((paper().width() - fitted.width()).abs() > 1.0);
++    h.app.run("view.fit", json!({})).unwrap();
++    for _ in 0..3 {
++        h.frame();
++        assert_eq!(paper(), fitted, "the pointer is still over the sheet");
++    }
++    wheel(&mut h, -2.0);
++    assert!((paper().width() - fitted.width()).abs() > 1.0, "fresh input during the tail");
++    h.app.run("view.home", json!({})).unwrap();
++    h.frames(60);
++    assert_eq!(paper(), fitted);
++    assert!(h.app.preferences.smooth_wheel_zoom);
++    assert!(!h.app.viewport.wheel_zoom_raw_until_idle);
++}
++
+ #[test]
+ fn navigation_tools_do_not_drag_drawing_views() {
+     let (mut h, front) = plate_sheet();
+diff --git a/crates/ui-egui/src/navigation.rs b/crates/ui-egui/src/navigation.rs
+index d2c069148030bdd37cec383b0f50128c6995c94c..945bc9f9f2192d2282ad4ac16dbb11fef36cc0ac 100644
+--- a/crates/ui-egui/src/navigation.rs
++++ b/crates/ui-egui/src/navigation.rs
+@@ -870,7 +870,7 @@ pub(crate) struct CameraInput {
+ /// and orbit snapping. Every camera page calls this, so the mouse moves the camera the same way
+ /// in every workspace (#1454). With `caps.pick` off nothing under the pointer is treated as
+ /// selectable, so a press that would start a selection navigates as on empty space; with
+-/// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
++/// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
+ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+     remember_selection_pivot(app);
+     consume_middle_paste(app, ui, rect, resp);
+@@ -1468,8 +1468,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
+     // FreeCAD's Blender style pans when the left and right buttons are dragged together. The
+     // Blender preset binds neither button to pan, so add the chord only in arcball mode.
+     let left_right_pan = app.preferences.arcball_orbit && app.preferences.nav == "blender" && right_drag && primary_down && !middle && dragging;
+-    let button_mode = if left_right_pan { Some(NavMode::Pan) } else { button_mode };
+-    // Without orbit (a flat page), bindings that orbit do nothing.
++    // A sheet cannot turn. Use its otherwise idle middle orbit drag to move the page.
++    // Resolve the preset, modifiers and drag lock first, leaving chords, Zoom and Nothing intact.
++    let sheet_pan = !caps.orbit
++        && middle
++        && chord.is_none()
++        && button_mode == Some(NavMode::Orbit)
++        && (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app));
++    let button_mode = if left_right_pan || sheet_pan { Some(NavMode::Pan) } else { button_mode };
+     let allowed = |m: NavMode| caps.orbit || m != NavMode::Orbit;
+     let motion = match toggled_hover {
+         Some(p) => modifier_motion(app, ui, ui.is_enabled(), Some(p), mods, picking),

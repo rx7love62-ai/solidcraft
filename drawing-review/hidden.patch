@@ -1,0 +1,469 @@
+diff --git a/assets/locales/pending/drawing-dimension-hidden-lines.json b/assets/locales/pending/drawing-dimension-hidden-lines.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..eadecd1597c1080645dd19b8512b98b64a4b42b2
+--- /dev/null
++++ b/assets/locales/pending/drawing-dimension-hidden-lines.json
+@@ -0,0 +1,26 @@
++{
++  "en": {
++    "ui.drawing_dimension_tool.prefer_hidden": "Prefer hidden lines"
++  },
++  "ar": {
++    "ui.drawing_dimension_tool.prefer_hidden": "تفضيل الخطوط المخفية"
++  },
++  "de": {
++    "ui.drawing_dimension_tool.prefer_hidden": "Verdeckte Kanten bevorzugen"
++  },
++  "he": {
++    "ui.drawing_dimension_tool.prefer_hidden": "העדפת קווים מוסתרים"
++  },
++  "ja": {
++    "ui.drawing_dimension_tool.prefer_hidden": "隠れ線を優先"
++  },
++  "ko": {
++    "ui.drawing_dimension_tool.prefer_hidden": "숨은선 우선"
++  },
++  "vi": {
++    "ui.drawing_dimension_tool.prefer_hidden": "Ưu tiên nét khuất"
++  },
++  "zh": {
++    "ui.drawing_dimension_tool.prefer_hidden": "优先选择隐藏线"
++  }
++}
+diff --git a/crates/engine/src/cmd/drawing_scene.rs b/crates/engine/src/cmd/drawing_scene.rs
+index 9b42b5daac2d5585b5eea0213431a56c2528a0b7..4c4cc0ac81773838af3e55cd53ab6f231a832161 100644
+--- a/crates/engine/src/cmd/drawing_scene.rs
++++ b/crates/engine/src/cmd/drawing_scene.rs
+@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status
+     .doc_only()
+     .contract(&LINE_CONTRACT)
+     .output(output_schema_for::<SheetLineResult>)
+-    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how far from a line the point may be (default 1) → {line: {view, occurrence, body, reference, source: {kind: edge, edge, tangent} or {kind: silhouette, face}, distance_mm} or null}: in the view drawing.scene.hit finds there (over the views alone), the nearest line within the band, of two as near the one drawn on top, named as drawing.view.snapshot names its lines; flat?: on a flat pattern view, which draws no model lines, {view, body, place: {edge: [x, y]}, {bend: [x, y]} or {hole: [x, y]} in the flat's own mm, as drawing.dimension.add's flat kinds take it, distance_mm}: its nearest straight edge, bend line or round cut-out within the band. The sheet's views out of date are drawn first, as the page draws them; a view that can't be drawn has no lines. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
++    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how far from a line the point may be (default 1); prefer_hidden?: on non-section views, prefer a hidden line in the band, including an exact edge covered by another body on an unbroken, non-detail view (default false) → {line: {view, occurrence, body, reference, source: {kind: edge, edge, tangent} or {kind: silhouette, face}, distance_mm} or null}: in the view drawing.scene.hit finds there (over the views alone), the nearest line within the band, of two as near the one drawn on top, named as drawing.view.snapshot names its lines; flat?: on a flat pattern view, which draws no model lines, {view, body, place: {edge: [x, y]}, {bend: [x, y]} or {hole: [x, y]} in the flat's own mm, as drawing.dimension.add's flat kinds take it, distance_mm}: its nearest straight edge, bend line or round cut-out within the band. The sheet's views out of date are drawn first, as the page draws them; a view that can't be drawn has no lines. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
+     CommandSpec::new(CMD, "Draw Sheet", crate::checked!("drawing.scene", scene))
+     .icon("export")
+     .in_drawing()
+@@ -130,7 +130,11 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
+         return Err(crate::params::bad(LINE, "band_mm is a finite number, 0 or more"));
+     }
+     let sheet = crate::drawing_scene::sheet_id(s.drawing(LINE)?, &request.sheet, LINE)?;
+-    let found = crate::drawing_scene::line_at(s, sheet, request.point_mm.0, request.band_mm)?;
++    let found = if request.prefer_hidden {
++        crate::drawing_scene::line_preferring_hidden(s, sheet, request.point_mm.0, request.band_mm, true)?
++    } else {
++        crate::drawing_scene::line_at(s, sheet, request.point_mm.0, request.band_mm)?
++    };
+     // A flat pattern view draws no model lines: there, the place of its flat.
+     let flat = match found {
+         Some(_) => None,
+diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
+index b104113f19dee383dcc0ff9719895ddf294581df..8c66823981d2baa2356ea84915781e5d219eef97 100644
+--- a/crates/engine/src/drawing_scene.rs
++++ b/crates/engine/src/drawing_scene.rs
+@@ -617,14 +617,21 @@ pub struct LineHit {
+ /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
+ /// copy of the design; the design is unchanged.
+ pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+-    line_in(s, sheet, point_mm, band_mm, true)
++    line_in(s, sheet, point_mm, band_mm, true, false)
+ }
+ 
+ /// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
+ /// the provider has drawn it beside the window. For a pick that follows the pointer, which must
+ /// not draw a view on the window's thread each time the pointer moves.
+ pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+-    line_in(s, sheet, point_mm, band_mm, false)
++    line_in(s, sheet, point_mm, band_mm, false, false)
++}
++
++/// A dimension pick on a non-section view. Prefer the nearest hidden stroke in the band,
++/// then a hidden edge covered by a different body. Otherwise use the normal pick.
++/// A hover (draw = false) reads only the sheet as it currently shows.
++pub fn line_preferring_hidden(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
++    line_in(s, sheet, point_mm, band_mm, draw, true)
+ }
+ 
+ /// Whether view `view`, as last drawn, has a line a click can pick ([`line_at`]): a stroke a body
+@@ -639,7 +646,7 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
+ }
+ 
+ /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+-fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
++fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool) -> Result<Option<LineHit>> {
+     let d = s.drawing(CMD)?.clone();
+     let answer = if draw {
+         extract(s, sheet)?;
+@@ -663,17 +670,29 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
+     // The group is centred on the view, as it was drawn.
+     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
+     // model source compete for a model pick, even when a decoration is painted over that edge.
+-    let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
+-    let Some((at, distance_mm)) = nearest_indexed_stroke(pickable, point_mm - centre, band_mm) else { return Ok(None) };
+-    let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
+-    else {
+-        return Ok(None);
++    let pickable = || group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
++    let point = point_mm - centre;
++    // Section edges belong to the cut solid, not necessarily the original model.
++    let prefer_hidden = prefer_hidden && entry.view.cut.is_none();
++    let hidden = if prefer_hidden {
++        // A dashed model stroke has one continuous path, including its gaps.
++        let dashed = pickable().filter(|(_, item)| matches!(item, Item::Stroke { pattern: Some(_), .. }));
++        nearest_indexed_stroke(dashed, point, band_mm)
++    } else {
++        None
+     };
+-    let path = match group.items.get(at) {
+-        // Moved as the sheet draws it ([`moved`]).
+-        Some(Item::Stroke { path, .. }) => shifted(path, centre),
+-        _ => Vec::new(),
++    let Some((at, distance_mm)) = hidden.or_else(|| nearest_indexed_stroke(pickable(), point, band_mm)) else { return Ok(None) };
++    let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
++    let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
++    let (shown, source, distance_mm, path) = if prefer_hidden
++        && hidden.is_none()
++        && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
++    {
++        (back, edge, distance, shifted(&[seg], centre))
++    } else {
++        (shown, source, distance_mm, shifted(path, centre))
+     };
++    let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
+     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+ }
+@@ -1475,6 +1494,25 @@ impl Drawn {
+ struct Owners {
+     bodies: Vec<Shown>,
+     items: Vec<Option<(usize, Source)>>,
++    covered_edges: Vec<(usize, Source, Seg2)>,
++}
++
++impl Owners {
++    /// The nearest exact edge behind the ordinary pick. Do not swap a body's front and
++    /// rear rims or reach past the selected stroke to another edge nearby.
++    fn covered_under(&self, front: usize, point: Vec2, band: f64, distance: f64) -> Option<(usize, Source, Seg2, f64)> {
++        let mut best = None;
++        for &(shown, source, seg) in &self.covered_edges {
++            if shown == front || !seg.bounds().inflated(band).contains(point) {
++                continue;
++            }
++            let d = seg.point_at(seg.closest_param(point)).dist(point);
++            if d <= band && d <= distance + solidcraft_geom::EPS && best.is_none_or(|(_, _, _, nearest)| d < nearest) {
++                best = Some((shown, source, seg, d));
++            }
++        }
++        best
++    }
+ }
+ 
+ /// A dimension's lines for a sheet scene, centred on its view, and how it read; or a note's or a
+@@ -1836,7 +1874,13 @@ fn draw(
+             if group.records() > MAX_RECORDS {
+                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
+             }
+-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
++            // These paths have not been clipped to a detail or shortened at a break.
++            let covered_edges = if request.hidden && view.cut.is_none() && view.detail.is_none() && view.breaks.is_none() {
++                lines.made.covered_edges
++            } else {
++                Vec::new()
++            };
++            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges }));
+             Drawn {
+                 group: Some(Arc::new(group)),
+                 status: Status::Drawn,
+diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..9a10beb691d77dad53c482a7ae631140c980274d 100644
+--- a/crates/engine/src/drawing_scene_tests.rs
++++ b/crates/engine/src/drawing_scene_tests.rs
+@@ -1141,6 +1141,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
+     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+     let owners = Owners {
+         bodies: vec![shown],
++        covered_edges: Vec::new(),
+         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+     };
+     let drawn = Drawn {
+@@ -4530,6 +4531,54 @@ fn a_press_names_the_line_under_it() {
+     assert!(s.execute("drawing.scene.line", &json!({"sheet": "no such", "point_mm": [0.0, 0.0]})).is_err());
+ }
+ 
++/// A 45 mm cover hides the plate's top edge. A 6 mm notch at x=30 leaves
++/// 100 - (30 + 6) = 64 mm of that edge to the right, including the covered part.
++#[test]
++fn hidden_dimension_priority_names_the_model_edge_under_a_cover() {
++    let mut s = Session::default();
++    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
++    let notch = json!({"radius": 6, "height": 52, "base": [30, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
++    run(&mut s, "solid.cylinder", notch);
++    let cover = json!({"corner": [15, -10, 0], "length": 45, "width": 5, "height": 20, "body_name": "Cover", "operation": "new"});
++    run(&mut s, "solid.box", cover);
++    run(&mut s, "drawing.create", json!({}));
++    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
++    let view = run(&mut s, "drawing.view.base", front)["view"].clone();
++    let sheet = s.doc.drawings[0].sheets[0].id;
++    let pick = |s: &mut Session, point: [f64; 2], prefer: bool| {
++        let p = json!({"sheet": "Sheet 1", "point_mm": point, "band_mm": 0.15, "prefer_hidden": prefer});
++        run(s, "drawing.scene.line", p)["line"].clone()
++    };
++    let on = [100.0, 170.0];
++    let visible = line_under(&mut s, sheet, on, 0.15);
++    let projections = s.drawing_scenes.projections;
++    assert_eq!(visible["body"], "Cover");
++    assert_eq!(pick(&mut s, on, false), visible);
++    let hidden = pick(&mut s, on, true);
++    assert_eq!(hidden["body"], "Plate");
++    // The same model edge is visible beyond the cover. Its rear rim must not take its place.
++    let exposed = [130.0, 170.0];
++    assert_eq!(hidden["source"], line_under(&mut s, sheet, exposed, 0.15)["source"]);
++    assert_eq!(pick(&mut s, exposed, true), pick(&mut s, exposed, false));
++    // Just inside the rim, a dashed arc is in the band but the cover is nearer.
++    let near = [85.9, 170.0];
++    assert_eq!(pick(&mut s, near, false)["body"], "Cover");
++    let arc = pick(&mut s, near, true);
++    assert_eq!(arc["body"], "Plate");
++    assert_eq!(arc["source"], line_under(&mut s, sheet, [80.0, 164.0], 0.15)["source"]);
++    assert_eq!(s.drawing_scenes.projections, projections, "picking must not redraw the view");
++    for (hit, expected) in [(&visible, 45.0), (&hidden, 64.0)] {
++        let edge = json!({"body": hit["body"], "index": hit["source"]["edge"]});
++        let p = json!({"view": view, "kind": {"length": {"edge": edge}}});
++        let dimension = run(&mut s, "drawing.dimension.add", p);
++        assert_eq!(dimension["exact"], true);
++        assert!((dimension["value"].as_f64().unwrap() - expected).abs() < 1e-6, "{dimension}");
++    }
++    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "visible"}}));
++    assert_eq!(pick(&mut s, on, true)["body"], "Cover");
++    assert!(pick(&mut s, [80.0, 164.0], true).is_null());
++}
++
+ /// A press names the part a line is of, and says when that part is reference: part `over`'s top edge
+ /// lies at z 20 and x 10..30, drawn with the percent taking it in.
+ #[test]
+diff --git a/crates/engine/src/drawing_view_exact.rs b/crates/engine/src/drawing_view_exact.rs
+index 48eb565f2aa82162ef307dce34503a52aa48b0c2..88a72021ceef49e9acbe9a45fc6975460b5a034f 100644
+--- a/crates/engine/src/drawing_view_exact.rs
++++ b/crates/engine/src/drawing_view_exact.rs
+@@ -71,6 +71,8 @@ pub(super) struct Exact {
+     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
+     /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
+     pub split: Vec<(usize, usize)>,
++    /// Exact edges omitted under another stroke. Pick-only, in paper coordinates.
++    pub covered_edges: Vec<(usize, Source, Seg2)>,
+     /// Pieces drawn by another piece, left out.
+     pub covered: usize,
+     /// Pieces whose visibility `hlr` couldn't tell, drawn as visible.
+@@ -406,6 +408,7 @@ pub(super) fn lines(
+         let mut exact = Exact {
+             drawn,
+             split: Vec::new(),
++            covered_edges: Vec::new(),
+             covered: 0,
+             uncertain: 0,
+             prepared: made,
+@@ -627,6 +630,25 @@ impl Calls<'_> {
+             let mut pieces = Vec::with_capacity(line.pieces.len());
+             for piece in &line.pieces {
+                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
++                    // HLR drops coincident strokes. Keep their model references separate from
++                    // the painted paths, bounded per view. Never pick an end-on edge or a chord.
++                    const MAX_COVERED_EDGES: usize = 8192;
++                    if hidden
++                        && !of_reference
++                        && piece.covered
++                        // A coincident trim can be uncertain even when the cover pass has paired it.
++                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
++                        && exact.covered_edges.len() < MAX_COVERED_EDGES
++                        && matches!(source, Source::Edge { .. })
++                        && matches!(piece.accuracy, CurveAccuracy::Analytic)
++                        && let [seg @ (Seg2::Line { .. } | Seg2::Arc { .. })] = piece.geometry.as_slice()
++                        && seg.length() > EPS
++                    {
++                        let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
++                        if paper_arc_fits(&paper) {
++                            exact.covered_edges.push((i, source, paper));
++                        }
++                    }
+                     continue;
+                 };
+                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
+diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..2c6bda1f3e3d4f8987fc46722de654b5c4dd63cd 100644
+--- a/crates/engine/src/drawing_view_lines.rs
++++ b/crates/engine/src/drawing_view_lines.rs
+@@ -116,6 +116,8 @@ pub struct Lines {
+ /// from the mesh.
+ #[derive(Clone, Debug, Default)]
+ pub struct Made {
++    /// Omitted hidden edges of exact bodies, for picking only.
++    pub(crate) covered_edges: Vec<(usize, Source, Seg2)>,
+     pub exact: usize,
+     pub from_mesh: BTreeMap<Fallback, usize>,
+     /// Edges of the bodies drawn exact that came from the mesh: splits between two faces of one
+@@ -221,6 +223,9 @@ fn lines_with(
+         occlusion_ms: drawn.occlusion_ms,
+         ..Stats::default()
+     };
++    // A later refusal can have sent an entire body to the mesh projection.
++    made.covered_edges = drawn.covered_edges;
++    made.covered_edges.retain(|(i, _, _)| drawn.drawn.get(*i).is_some_and(|lines| lines.is_ok()));
+     let mut covered = drawn.covered;
+     let mut out = Vec::new();
+     let mut from_mesh = vec![false; placed.len()];
+diff --git a/crates/engine/src/schema/drawing_scene.rs b/crates/engine/src/schema/drawing_scene.rs
+index be29001d2d621e06fc996963b38a2cb848d5e6d7..862027734bf15692bd00042f8c9f2b1828236b35 100644
+--- a/crates/engine/src/schema/drawing_scene.rs
++++ b/crates/engine/src/schema/drawing_scene.rs
+@@ -298,6 +298,9 @@ pub struct SheetLineParams {
+     /// when not given).
+     #[serde(default = "one_mm")]
+     pub band_mm: f64,
++    /// Prefer a hidden model edge in the band. The ordinary nearest line wins by default.
++    #[serde(default)]
++    pub prefer_hidden: bool,
+ }
+ 
+ fn one_mm() -> f64 {
+diff --git a/crates/ui-egui/src/drawing_workspace.rs b/crates/ui-egui/src/drawing_workspace.rs
+index bd9be1a12710868afa944be9dae8d874bdb5188e..6f139e3b24d05711c2d55e82b66061e8d9c3b9bd 100644
+--- a/crates/ui-egui/src/drawing_workspace.rs
++++ b/crates/ui-egui/src/drawing_workspace.rs
+@@ -60,6 +60,8 @@ pub struct State {
+     breaks: Option<breaks::Draft>,
+     export: Option<export::ExportForm>,
+     dimension: Option<dimension::Draft>,
++    /// Only applies while the Dimension tool is in hand.
++    prefer_hidden_dimension: bool,
+     edge_hover: Option<edge_pick::Hover>,
+     dimension_edit: Option<panels::DimensionEdit>,
+     balloon: Option<balloon::Draft>,
+@@ -144,6 +146,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
+         app.drawing_workspace.section = None;
+         app.drawing_workspace.breaks = None;
+         app.drawing_workspace.dimension = None;
++        app.drawing_workspace.prefer_hidden_dimension = false;
+         app.drawing_workspace.edge_hover = None;
+         app.drawing_workspace.dimension_edit = None;
+         app.drawing_workspace.centre_line = None;
+@@ -562,6 +565,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
+     app.drawing_workspace.breaks = None;
+     app.drawing_workspace.export = None;
+     app.drawing_workspace.dimension = None;
++    app.drawing_workspace.prefer_hidden_dimension = false;
+     app.drawing_workspace.edge_hover = None;
+     app.drawing_workspace.dimension_edit = None;
+     app.drawing_workspace.centre_line = None;
+diff --git a/crates/ui-egui/src/drawing_workspace/dimension.rs b/crates/ui-egui/src/drawing_workspace/dimension.rs
+index 270ea379eb0817a6f363f75726039138e11901f2..c4c46bd1ee092e691f8ca8e0985ba834dd39969f 100644
+--- a/crates/ui-egui/src/drawing_workspace/dimension.rs
++++ b/crates/ui-egui/src/drawing_workspace/dimension.rs
+@@ -335,6 +335,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
+     let mut overall = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.overall);
+     let close = super::inset(ui, |ui| {
+         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
++        ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
+         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
+             set_overall(app, overall);
+         }
+@@ -588,6 +589,36 @@ mod tests {
+         app.session.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).map_err(|e| e.to_string())
+     }
+ 
++    /// The option changes the dimension hover without a mouse move. Other tools
++    /// still pick the cover, and leaving Dimension restores its normal priority.
++    #[test]
++    fn hidden_dimension_priority_is_local_to_the_tool_and_its_hover() {
++        let mut s = solidcraft_engine_app::session();
++        s.execute("solid.box", &json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"})).unwrap();
++        let cover = json!({"corner": [15, -10, 0], "length": 45, "width": 5, "height": 20, "body_name": "Cover", "operation": "new"});
++        s.execute("solid.box", &cover).unwrap();
++        s.execute("drawing.create", &json!({})).unwrap();
++        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
++        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
++        let sheet = s.doc.drawings[0].sheets[0].id;
++        let mut app = SolveApp::new(s, crate::Services::default());
++        let point = Vec2::new(100.0, 170.0);
++        let click = |app: &mut SolveApp| pick_with_flat(app, sheet, point, 0.15, true).unwrap().unwrap().1;
++        let hover = |app: &mut SolveApp| hovered_with_flat(app, OnScreen::for_test(), sheet, point, 0.15, true).unwrap().1;
++        assert_eq!(click(&mut app).body, "Cover");
++        assert_eq!(hover(&mut app).body, "Cover");
++        app.drawing_workspace.prefer_hidden_dimension = true;
++        let rear = hover(&mut app);
++        assert_eq!(rear.body, "Plate");
++        assert!(rear.same(&click(&mut app)));
++        assert_eq!(pick(&mut app, sheet, point, 0.15, true).unwrap().unwrap().1.body, "Cover");
++        let kind = kind_for(&app, &[rear], Vec2::new(100.0, 190.0)).unwrap();
++        let dimension = add(&mut app, &view, kind).unwrap();
++        assert!((dimension["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{dimension}");
++        close_panel(&mut app);
++        assert_eq!(click(&mut app).body, "Cover");
++    }
++
+     /// An edge picked on a part inside a component is dimensioned.
+     #[test]
+     fn an_edge_of_a_part_in_a_component_can_be_dimensioned() {
+diff --git a/crates/ui-egui/src/drawing_workspace/edge_pick.rs b/crates/ui-egui/src/drawing_workspace/edge_pick.rs
+index c53c46fe1587bb04f4596be14f279045614b47a6..c31fab2205cdc7939606f190c6017dc8bf9d101e 100644
+--- a/crates/ui-egui/src/drawing_workspace/edge_pick.rs
++++ b/crates/ui-egui/src/drawing_workspace/edge_pick.rs
+@@ -34,6 +34,7 @@ pub(super) struct Hover {
+     at: Vec2,
+     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
+     flat: bool,
++    prefer_hidden: bool,
+     hit: Option<(u64, Picked)>,
+ }
+ 
+@@ -221,8 +222,18 @@ impl Picked {
+ /// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
+ /// thread.
+ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+-    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
+-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
++    pick_line(app, sheet, point, band, draw, false)
++}
++
++fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
++    let line = if prefer_hidden {
++        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
++    } else if draw {
++        drawing_scene::line_at(&mut app.session, sheet, point, band)
++    } else {
++        drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
++    };
++    let Some(hit) = line.map_err(|error| error.to_string())? else { return Ok(None) };
+     let of = match hit.source {
+         Source::Edge { edge, .. } => Of::Edge(edge),
+         Source::Silhouette { face } => Of::Outline(face),
+@@ -246,7 +257,8 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
+ /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
+ /// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
+ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+-    if let Some(hit) = pick(app, sheet, point, band, draw)? {
++    let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
++    if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
+         return Ok(Some(hit));
+     }
+     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+@@ -308,6 +320,7 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
+     }
+     let revision = app.session.revision;
+     let drawn = drawing_scene::drawn_serial(&app.session);
++    let prefer_hidden = flat && app.drawing_workspace.prefer_hidden_dimension;
+     let kept = app
+         .drawing_workspace
+         .edge_hover
+@@ -320,11 +333,12 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
+                 && h.revision == revision
+                 && h.drawn == drawn
+                 && h.flat == flat
++                && h.prefer_hidden == prefer_hidden
+                 && h.hit.is_some()
+                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
+         });
+     let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };
+-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, hit: looked_up(app).ok().flatten() });
++    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
+     let hit = hover.hit.clone();
+     app.drawing_workspace.edge_hover = Some(hover);
+     hit
