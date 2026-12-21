@@ -1,5 +1,5 @@
 diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
-index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a7e7bfed2 100644
+index 0a4457ace3f02cdf0bf07507d27a54172d422a25..29d80df46fd7de1f051ded64fe60474f35eb088f 100644
 --- a/crates/engine/src/cmd/drawing_view.rs
 +++ b/crates/engine/src/cmd/drawing_view.rs
 @@ -2717,17 +2717,23 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
@@ -79,14 +79,14 @@ index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a
 +    let placed = crate::drawing_view::placed(&resolved, Ok(bounds), centre, SECTION)?;
 +    let reply = created_at(s, SECTION, id, false, placed)?;
 +    if let (Some(cut), Some(section)) = (&resolved.cut, section) {
-+        crate::drawing_scene::keep_new_section(s, staged.id, id, cut, section);
++        crate::drawing_scene::stage_new_section(s, staged.id, id, cut, section);
 +    }
 +    Ok(reply)
  }
  
  /// The reply for view `id`, just made by `cmd`: its sheet, its scale (`fitted` when worked out),
 diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
-index b104113f19dee383dcc0ff9719895ddf294581df..96a463c60662895feef0fd9a1dc7f5af40bc7617 100644
+index b104113f19dee383dcc0ff9719895ddf294581df..e34144dbb805e1fc17e8c7c6f6e5dc3d32b22f69 100644
 --- a/crates/engine/src/drawing_scene.rs
 +++ b/crates/engine/src/drawing_scene.rs
 @@ -663,8 +663,7 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
@@ -178,7 +178,16 @@ index b104113f19dee383dcc0ff9719895ddf294581df..96a463c60662895feef0fd9a1dc7f5af
              Drawn {
                  group: Some(Arc::new(group)),
                  status: Status::Drawn,
-@@ -5421,12 +5483,31 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
+@@ -3710,6 +3772,8 @@ pub struct Cache {
+     prepared: Option<Box<PreparedBodies>>,
+     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
+     section_prepared: SectionCaches,
++    /// Held only between building a new section and accepting or rolling back its command.
++    pub(crate) staged_section: Option<Box<StagedSection>>,
+     last: Option<Assembled>,
+     /// The world state a deferred drawing may draw from: its last [`update`].
+     updated: Option<Arc<ModelState>>,
+@@ -5421,12 +5485,52 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
  /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
  /// here, so each says the same of a view.
  fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
@@ -195,19 +204,40 @@ index b104113f19dee383dcc0ff9719895ddf294581df..96a463c60662895feef0fd9a1dc7f5af
 +    }
 +}
 +
-+/// Lend the new view's cut to its first draw. The ordinary section cache checks the line, source
-+/// state and visible bodies again. No paper lines or view status have been computed yet.
-+pub(crate) fn keep_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
++pub(crate) struct StagedSection {
++    drawing: u64,
++    id: u64,
++    cut: Cut,
++    measured: MeasuredSection,
++}
++
++#[cfg(test)]
++thread_local! {
++    static CANCEL_STAGED_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// The outer command can still reject the edit. Leave the live cache and its eviction order alone.
++pub(crate) fn stage_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
++    s.drawing_scenes.staged_section = Some(Box::new(StagedSection { drawing, id, cut: cut.clone(), measured }));
++    #[cfg(test)]
++    if CANCEL_STAGED_SECTION.replace(false) {
++        solidcraft_doc::progress::current().unwrap().cancel();
++    }
++}
++
++/// Lend only a committed cut to its first draw. A nested command can still be rolled back by its caller.
++pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
      let cache = &mut s.drawing_scenes;
 -    if cache.drawing != Some(d.id) {
 -        cache.take_kept(d.id);
 -        cache.drawing = Some(d.id);
-+    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) || solidcraft_kernel::watch::cancelled() {
++    let StagedSection { drawing, id, cut, measured } = staged;
++    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) {
 +        return;
      }
 -    keep_what_shows_the_same(s, on, state);
 +    cache.select_drawing(drawing);
-+    let mut section = cache.section_prepared.take(id, cut);
++    let mut section = cache.section_prepared.take(id, &cut);
 +    section.measured = Some(measured);
 +    cache.section_prepared.keep(id, section);
 +    cache.keep_within(SHEET_KEPT_BYTES);
@@ -215,7 +245,7 @@ index b104113f19dee383dcc0ff9719895ddf294581df..96a463c60662895feef0fd9a1dc7f5af
  
  /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
 diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
-index 12e82e14d3e08c0b1a00d149a165c82751474c87..d4e83102d6863674628d270e25f785bb27e6e829 100644
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..24d0b1edca01af7232a791c2a06863872c89931d 100644
 --- a/crates/engine/src/drawing_scene_tests.rs
 +++ b/crates/engine/src/drawing_scene_tests.rs
 @@ -1140,6 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
@@ -316,7 +346,7 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..d4e83102d6863674628d270e25f785bb
  fn line_under(s: &mut Session, sheet: u64, point: [f64; 2], band: f64) -> Value {
      let reply = run(s, "drawing.scene.line", json!({"sheet": ids::encode(sheet), "point_mm": point, "band_mm": band}));
      let schema = output_schema_for::<crate::schema::drawing_scene::SheetLineResult>();
-@@ -4903,6 +4987,66 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+@@ -4903,6 +4987,86 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
      ids::decode(made["view"].as_str().unwrap()).unwrap()
  }
  
@@ -378,6 +408,26 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..d4e83102d6863674628d270e25f785bb
 +    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
 +    assert_eq!(s.drawing("test").unwrap(), &before);
 +    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
++}
++
++/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
++#[test]
++fn a_late_cancel_preserves_the_previous_section_cache() {
++    let (mut s, _, [front, _]) = front_and_top();
++    let previous = add_full_section(&mut s, front, 30.0);
++    let before = s.drawing("test").unwrap().clone();
++    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
++    assert_eq!(kept(&s), vec![previous]);
++    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
++    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
++    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
++    CANCEL_STAGED_SECTION.set(true);
++    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
++    assert!(!CANCEL_STAGED_SECTION.replace(false));
++    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
++    assert_eq!(s.drawing("test").unwrap(), &before);
++    assert!(s.drawing_scenes.staged_section.is_none());
++    assert_eq!(kept(&s), vec![previous]);
 +}
 +
  /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
@@ -602,7 +652,7 @@ index 48eb565f2aa82162ef307dce34503a52aa48b0c2..8d634921d5562b2c0a9e96af5ea56169
          let mut prepared = PreparedBodies::default();
          let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
 diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
-index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01999cafb8 100644
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..68a7b3f006017f9bbe3472f70a8a13d01ab21e9c 100644
 --- a/crates/engine/src/drawing_view_lines.rs
 +++ b/crates/engine/src/drawing_view_lines.rs
 @@ -7,6 +7,7 @@
@@ -640,7 +690,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      shown: &ShownSet,
      frame: &ViewFrame,
      request: &LineRequest,
-@@ -284,44 +285,68 @@ fn meshed(
+@@ -284,44 +285,69 @@ fn meshed(
  ) -> Result<Lines> {
      let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
      let started = web_time::Instant::now();
@@ -666,14 +716,15 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
 -                if let Some(slot) = placement.visibility.get_mut(*edge) {
 -                    *slot = false;
 +    let of = exact::MeshesOf::new(shown, placed, model_chord_mm, tangent_edges);
-+    let want_hidden = hidden || reference_hidden;
++    let has_reference = shown.bodies.iter().any(|body| body.reference);
++    let want_hidden = hidden || (has_reference && reference_hidden);
 +    // A section can clip its edges and a reference can change which parts hide others.
 +    // Only a plain model view uses the saved intervals, and only in the state that made them.
 +    let cacheable = shown.section_edges.is_empty()
 +        && shown.cut.is_empty()
 +        && shown.uncut.is_none()
 +        && shown.closed.is_none()
-+        && !shown.bodies.iter().any(|body| body.reference)
++        && !has_reference
 +        && prepared.serves(&shown.state);
 +    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
 +    let saved = key.as_ref().and_then(|key| prepared.projection(key));
@@ -742,7 +793,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
      let mut covered = 0;
      for line in &drawing.lines {
-@@ -339,14 +364,14 @@ fn meshed(
+@@ -339,14 +365,14 @@ fn meshed(
      // that short of the corner.
      let join = 2.0 * drawing.eps;
      let runs: Vec<(Owner, Vec<(bool, Vec<Vec2>)>)> = by_owner.into_iter().map(|(owner, stretches)| (owner, chain(&stretches, join))).collect();
@@ -760,7 +811,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
              Origin::Silhouette(face) => Source::Silhouette { face: face as usize },
          };
          let arc = arcs.get(&owner);
-@@ -370,9 +395,9 @@ fn meshed(
+@@ -370,9 +396,9 @@ fn meshed(
          out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, pieces });
      }
      let stats = Stats {
@@ -773,7 +824,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          segments: drawing.segments,
          prepare_ms,
          projection_ms: drawing.projection_ms,
-@@ -548,7 +573,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
+@@ -548,7 +574,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
  /// view, as that arc in the view's plane coordinates, by owner. `planar_edges` is asked only for
  /// curved edges, and once for the placements of one shared mesh turned the same way: a part placed
  /// again that way only shifts on the view's plane.
@@ -782,7 +833,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut curved: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
      for (owner, pieces) in runs {
          if let Origin::Edge(edge) = owner.origin
-@@ -557,7 +582,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+@@ -557,7 +583,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
              curved.entry(owner.placement).or_default().insert(edge as usize);
          }
      }
@@ -791,7 +842,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut classes: BTreeMap<(usize, [u64; 9]), (u32, BTreeSet<usize>)> = BTreeMap::new();
      for (&placement, edges) in &curved {
          if let Some(key) = class(placement) {
-@@ -576,7 +601,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+@@ -576,7 +602,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
      let mut out = HashMap::new();
      for (&placement, edges) in &curved {
          let Some((first, arcs)) = class(placement).and_then(|key| found.get(&key)) else { continue };
@@ -800,7 +851,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          let shift = shift(&here.transform) - shift(&there.transform);
          let Some(by) = Similarity2::new(1.0, 0.0, Vec2::new(shift.dot(basis.x), shift.dot(basis.y))) else { continue };
          for edge in edges {
-@@ -1102,7 +1127,8 @@ mod tests {
+@@ -1102,7 +1128,8 @@ mod tests {
      fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
          let (set, frame, request) = asked(s, view, tangent_edges);
          let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
@@ -810,7 +861,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          (exact, mesh)
      }
  
-@@ -1130,10 +1156,92 @@ mod tests {
+@@ -1130,10 +1157,97 @@ mod tests {
          let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
          assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
          assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
@@ -833,6 +884,11 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
 +            lines_with(&s, &set, &frame, &LineRequest { hidden, ..request }, &budget, prepared, "test").unwrap()
 +        };
 +        let mut prepared = PreparedBodies::default();
++        // A reference-only style on a model-only view must not precompute hidden intervals.
++        let reference_only = LineRequest { hidden: false, reference_hidden: true, ..request };
++        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &mut prepared, "test").unwrap();
++        assert_eq!(visible.lines, draw(false, &mut PreparedBodies::default()).lines);
++        prepared.rest();
 +        let first = draw(true, &mut prepared);
 +        assert_eq!(first.made.provenance(), "mesh_projection");
 +        assert!(!edges(&first, Some(Visibility::Hidden)).is_empty());
@@ -904,6 +960,29 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      /// Views of one shown set share the bodies they prepare (#13218): the block's iso view, after its
      /// front view, prepares nothing and draws the lines it draws alone. A view of another model
      /// state prepares its own and lends nothing, so the first state's views still share.
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index cc9142b9b58b5e280544affc6154b7ed7e051b95..6d0e1ccfdca4618b69bbfa28b9ef76ee4a6916f7 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -5917,6 +5917,8 @@ impl Session {
+             None => (spec.run)(self, params).map(|v| (v, None)),
+         }));
+         drop(scope);
++        // Keep the candidate local across post-command checks. Even an early error drops it.
++        let staged_section = self.drawing_scenes.staged_section.take();
+         let r = match r {
+             Ok(r) => r,
+             Err(p) => {
+@@ -6277,6 +6279,9 @@ impl Session {
+         // A finished command gave out the ids below the counter it left; a failed one gave out
+         // none, and its design went back with the counter it had.
+         if outermost && result.is_ok() {
++            if let Some(section) = staged_section {
++                drawing_scene::finish_new_section(self, *section);
++            }
+             self.issued_ids = self.issued_ids.max(self.doc.next_id);
+         }
+         // What undo or redo offered from its step was for the evaluation just made.
 diff --git a/crates/engine/src/mesh_lines/meshes.rs b/crates/engine/src/mesh_lines/meshes.rs
 index ee559a44e73eeeae6a59db1e4234aeda6a54c77f..46a12e8b019dc152ce29739d2bef85e9989d3f8a 100644
 --- a/crates/engine/src/mesh_lines/meshes.rs
@@ -1356,375 +1435,3 @@ index fb8b4ebf620d77859615f32a5dec2fa95a1e0969..e798b1a75ec9a0fce131c5a7cdd9de13
          assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
          let mut moved = box_mesh();
          moved.positions[6].z += 0.5;
-diff --git a/crates/kernel-solidcore/examples/step_native_worker.rs b/crates/kernel-solidcore/examples/step_native_worker.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..2a6b05d72fe0d234b7a67e5a17d3fc38868c93eb
---- /dev/null
-+++ b/crates/kernel-solidcore/examples/step_native_worker.rs
-@@ -0,0 +1,57 @@
-+//! Optional Windows x64 STEP worker. Build separately for each target CPU, without host pins.
-+//! The host passes an import-store identity and one whole STEP document, never file paths.
-+//! Only the kernel's completed native cache record and its actual key go back to the parent.
-+
-+use solidcraft_kernel_solidcore::{ImportStore, step_import_shared, wait_for_kept_imports, with_import_store};
-+use std::io::{self, Read, Write};
-+use std::sync::Arc;
-+use std::sync::atomic::{AtomicBool, Ordering};
-+
-+struct Response {
-+    identity: String,
-+    sent: AtomicBool,
-+}
-+
-+impl ImportStore for Response {
-+    fn identity(&self) -> &str {
-+        &self.identity
-+    }
-+
-+    fn read(&self, _: &str) -> Option<Vec<u8>> {
-+        None
-+    }
-+
-+    fn write(&self, key: &str, bytes: &[u8]) {
-+        let mut out = io::stdout().lock();
-+        if key.len() == 64
-+            && out.write_all(key.as_bytes()).is_ok()
-+            && out.write_all(&(bytes.len() as u64).to_le_bytes()).is_ok()
-+            && out.write_all(bytes).is_ok()
-+            && out.flush().is_ok()
-+        {
-+            self.sent.store(true, Ordering::Release);
-+        }
-+    }
-+}
-+
-+fn main() -> Result<(), Box<dyn std::error::Error>> {
-+    let mut input = io::stdin().lock();
-+    let mut size = [0; 2];
-+    input.read_exact(&mut size)?;
-+    let mut identity = vec![0; u16::from_le_bytes(size) as usize];
-+    input.read_exact(&mut identity)?;
-+    let store = Arc::new(Response { identity: String::from_utf8(identity)?, sent: AtomicBool::new(false) });
-+    let mut text = String::new();
-+    const LIMIT: u64 = 512 * 1024 * 1024;
-+    if input.take(LIMIT + 1).read_to_string(&mut text)? as u64 > LIMIT {
-+        return Err("STEP input exceeds the worker budget".into());
-+    }
-+    // Keep the import alive until its asynchronous checks have delivered the complete record.
-+    let import = with_import_store(store.clone(), || step_import_shared(&text))?;
-+    wait_for_kept_imports();
-+    drop(import);
-+    if !store.sent.load(Ordering::Acquire) {
-+        return Err("STEP import did not produce a complete record".into());
-+    }
-+    Ok(())
-+}
-diff --git a/crates/kernel-solidcore/src/step_in/mod.rs b/crates/kernel-solidcore/src/step_in/mod.rs
-index bfbed4956bc26a3bb41d3b41814b8a1f0bbe71ee..738881b2b15b0ee06f1bdca12f6d9c818d6ebcc4 100644
---- a/crates/kernel-solidcore/src/step_in/mod.rs
-+++ b/crates/kernel-solidcore/src/step_in/mod.rs
-@@ -14,6 +14,8 @@ mod pmi;
- pub mod records;
- mod store;
- mod tessellated;
-+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-+mod worker;
- 
- use std::collections::{BTreeMap, HashMap, HashSet};
- use std::sync::Arc;
-@@ -2193,6 +2195,25 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
-         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
-         return Ok(imp);
-     }
-+    // Only a cold, whole, default native read may use an optional helper. Keep nested
-+    // worker budgets, selected bodies, the incremental API and other rigor settings local.
-+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-+    if body_index.is_none()
-+        && heal
-+        && workers == parallel::workers()
-+        && crate::rigor::rigor() == crate::rigor::Rigor::Certified
-+        && let Some((store, stored_key)) = &stored
-+    {
-+        let imported = worker::read(text, store.as_ref(), stored_key);
-+        if crate::watch::cancelled() {
-+            return Err(crate::watch::cancelled_error("STEP import"));
-+        }
-+        if let Some(imp) = imported {
-+            let imp = with_file_time_stamp(Arc::new(imp), text);
-+            remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
-+            return Ok(imp);
-+        }
-+    }
-     LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
- }
- 
-diff --git a/crates/kernel-solidcore/src/step_in/tests.rs b/crates/kernel-solidcore/src/step_in/tests.rs
-index 51ec2faee40747cbc7db6ff44bc1ce052b599e3f..76aaefbee7d586436a3a1fe810d1c91be9722c15 100644
---- a/crates/kernel-solidcore/src/step_in/tests.rs
-+++ b/crates/kernel-solidcore/src/step_in/tests.rs
-@@ -13139,3 +13139,36 @@ fn benchmark_structure_read() {
-     solidcraft_profile::set_enabled(false);
-     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
- }
-+
-+/// Run explicitly with a pinned worker alongside this test binary on a compatible CPU.
-+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-+#[test]
-+#[ignore = "requires a local CPU-specific worker and a matching build-time pin"]
-+fn step_worker_restores_a_checked_assembly_and_its_cached_copy() {
-+    let mut text = two_instance_assembly();
-+    text.push_str(&" ".repeat(64 * 1024));
-+    let storage = Arc::new(MemoryStore::default());
-+    let comparison = step_import(&text).unwrap();
-+    let (_, key) = with_import_store(storage.clone(), || store::find(&pinned_text(&text), None, true)).unwrap();
-+    let from_worker = worker::read(&text, storage.as_ref(), &key).expect("the pinned helper must run");
-+    let cached = store::load(storage.as_ref(), &key).unwrap();
-+    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(from_worker).unwrap()));
-+    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(cached).unwrap()));
-+
-+    // Also exercise the public entry point. A persisted hit must skip worker dispatch.
-+    let storage = Arc::new(MemoryStore::default());
-+    let open = || {
-+        forget_recent_step_imports();
-+        let mark = solidcraft_profile::mark();
-+        let imp = with_import_store(storage.clone(), || step_import_shared(&text)).unwrap();
-+        let worker_calls = mark.report().rows.iter().filter(|row| row.name == "step.worker").count();
-+        assert_eq!(import_fingerprint(&comparison), import_fingerprint(&imp));
-+        worker_calls
-+    };
-+    solidcraft_profile::set_enabled(true);
-+    let first = open();
-+    let next = open();
-+    solidcraft_profile::set_enabled(false);
-+    assert_eq!((first, next), (1, 0));
-+    assert_eq!(storage.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-+}
-diff --git a/crates/kernel-solidcore/src/step_in/worker.rs b/crates/kernel-solidcore/src/step_in/worker.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..de6e0446c32251cac2ba486e84cf4707770f3852
---- /dev/null
-+++ b/crates/kernel-solidcore/src/step_in/worker.rs
-@@ -0,0 +1,223 @@
-+//! Optional CPU-specific STEP helpers for native x64 builds. No pins means no
-+//! subprocess or file probe. A missing or incompatible helper is a cache miss.
-+use super::{ImportStore, StepImport, store};
-+use crate::watch;
-+use sha2::{Digest, Sha256};
-+use std::arch::x86_64::{__cpuid, CpuidResult};
-+use std::fs::{File, OpenOptions};
-+use std::io::{self, Read, Write};
-+use std::os::windows::fs::OpenOptionsExt;
-+use std::os::windows::process::CommandExt;
-+use std::path::{Path, PathBuf};
-+use std::process::{Command, Stdio};
-+use std::time::{Duration, Instant};
-+
-+const AMD: Option<&str> = option_env!("SOLIDCRAFT_STEP_ZEN2_SHA256");
-+const V3: Option<&str> = option_env!("SOLIDCRAFT_STEP_V3_SHA256");
-+const MAX_REPLY: u64 = 2 << 30;
-+const MIN_TEXT: usize = 64 * 1024;
-+const MAX_TEXT: usize = 512 * 1024 * 1024;
-+
-+macro_rules! enabled {
-+    ($($feature:tt),+ $(,)?) => {
-+        true $(&& std::arch::is_x86_feature_detected!($feature))+
-+    };
-+}
-+
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+enum CpuVendor {
-+    Amd,
-+    Intel,
-+    Other,
-+}
-+
-+impl CpuVendor {
-+    fn from_cpuid(leaf_zero: CpuidResult) -> Self {
-+        let mut signature = [0; 12];
-+        signature[..4].copy_from_slice(&leaf_zero.ebx.to_le_bytes());
-+        signature[4..8].copy_from_slice(&leaf_zero.edx.to_le_bytes());
-+        signature[8..].copy_from_slice(&leaf_zero.ecx.to_le_bytes());
-+        match &signature {
-+            b"AuthenticAMD" => Self::Amd,
-+            b"GenuineIntel" => Self::Intel,
-+            _ => Self::Other,
-+        }
-+    }
-+}
-+
-+fn supports_zen2_worker() -> bool {
-+    supports_avx2_worker() && enabled!("sse4a", "adx", "aes", "pclmulqdq", "rdrand", "rdseed", "sha", "xsavec", "xsaveopt", "xsaves",)
-+}
-+
-+fn supports_avx2_worker() -> bool {
-+    // x86-64-v3 includes the long-mode LAHF/SAHF bit. std's AVX checks
-+    // also check whether the OS made the XMM and YMM registers available.
-+    __cpuid(0x8000_0000).eax >= 0x8000_0001
-+        && __cpuid(0x8000_0001).ecx & 1 != 0
-+        && enabled!(
-+            "sse3",
-+            "ssse3",
-+            "sse4.1",
-+            "sse4.2",
-+            "popcnt",
-+            "cmpxchg16b",
-+            "avx",
-+            "avx2",
-+            "bmi1",
-+            "bmi2",
-+            "f16c",
-+            "fma",
-+            "lzcnt",
-+            "movbe",
-+            "xsave",
-+        )
-+}
-+
-+fn choose_worker<T>(vendor: CpuVendor, amd: impl FnOnce() -> Option<T>, avx2: impl FnOnce() -> Option<T>) -> Option<(T, &'static str)> {
-+    if vendor == CpuVendor::Amd
-+        && let Some(executable) = amd()
-+    {
-+        return Some((executable, "znver2"));
-+    }
-+    avx2().map(|executable| (executable, "x86-64-v3"))
-+}
-+
-+/// Only load the adjacent helper fixed by the packager when compiling the host.
-+/// Hold the handle without write/delete sharing until the process is launched.
-+fn pinned(host: &Path, name: &str, pin: Option<&str>) -> Option<(PathBuf, File)> {
-+    let expected = pin?;
-+    let exe = host.with_file_name(name);
-+    let mut file = OpenOptions::new().read(true).share_mode(1).open(&exe).ok()?;
-+    let mut hash = Sha256::new();
-+    io::copy(&mut file, &mut hash).ok()?;
-+    (format!("{:x}", hash.finalize()) == expected).then_some((exe, file))
-+}
-+
-+fn response(mut input: impl Read, key: &str, budget: u64) -> io::Result<Vec<u8>> {
-+    let mut header = [0; 64];
-+    input.read_exact(&mut header)?;
-+    if header != key.as_bytes() {
-+        return Err(io::Error::other("wrong STEP cache key"));
-+    }
-+    let mut length = [0; 8];
-+    input.read_exact(&mut length)?;
-+    let n = u64::from_le_bytes(length);
-+    if n == 0 || n > budget.min(MAX_REPLY) {
-+        return Err(io::Error::other("STEP response exceeds budget"));
-+    }
-+    let mut bytes = Vec::new();
-+    bytes.try_reserve_exact(n as usize).map_err(io::Error::other)?;
-+    bytes.resize(n as usize, 0);
-+    input.read_exact(&mut bytes)?;
-+    if input.read(&mut [0])? != 0 {
-+        return Err(io::Error::other("wrong STEP response size"));
-+    }
-+    Ok(bytes)
-+}
-+
-+fn exchange(exe: &Path, identity: &str, text: &str, key: &str, budget: u64) -> io::Result<Vec<u8>> {
-+    let len = u16::try_from(identity.len()).map_err(io::Error::other)?;
-+    let mut child = Command::new(exe).creation_flags(0x0800_0000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-+    let outcome = std::thread::scope(|scope| {
-+        let mut writer = child.stdin.take().ok_or_else(|| io::Error::other("no STEP input pipe"))?;
-+        let reader = child.stdout.take().ok_or_else(|| io::Error::other("no STEP output pipe"))?;
-+        // Keep the calling thread free to cancel both a blocked write and a blocked read.
-+        let task = std::thread::Builder::new().spawn_scoped(scope, move || {
-+            writer.write_all(&len.to_le_bytes())?;
-+            writer.write_all(identity.as_bytes())?;
-+            writer.write_all(text.as_bytes())?;
-+            drop(writer);
-+            response(reader, key, budget)
-+        })?;
-+        let start = Instant::now();
-+        let success = loop {
-+            match child.try_wait() {
-+                Ok(Some(exit)) => break exit.success(),
-+                Ok(None) if !watch::cancelled() && start.elapsed() < Duration::from_secs(240) => std::thread::sleep(Duration::from_millis(10)),
-+                _ => {
-+                    let _ = child.kill();
-+                    break false;
-+                }
-+            }
-+        };
-+        let answer = task.join().map_err(|_| io::Error::other("STEP pipe stopped"))?;
-+        if !success {
-+            return Err(io::Error::other("STEP worker unavailable"));
-+        }
-+        answer
-+    });
-+    if outcome.is_err() {
-+        let _ = child.kill();
-+    }
-+    let _ = child.wait();
-+    outcome
-+}
-+
-+pub(super) fn read(text: &str, store: &dyn ImportStore, key: &str) -> Option<StepImport> {
-+    if AMD.is_none() && V3.is_none() || !(MIN_TEXT..=MAX_TEXT).contains(&text.len()) || watch::cancelled() {
-+        return None;
-+    }
-+    let budget = crate::available_memory_bytes()?.saturating_sub(2 << 30) / 4;
-+    if budget < text.len() as u64 {
-+        return None;
-+    }
-+    let host = std::env::current_exe().ok()?;
-+    let vendor = CpuVendor::from_cpuid(__cpuid(0));
-+    let ((exe, _guard), target) = choose_worker(
-+        vendor,
-+        || if AMD.is_some() && supports_zen2_worker() { pinned(&host, "solidcraft-step-worker.exe", AMD) } else { None },
-+        || if V3.is_some() && supports_avx2_worker() { pinned(&host, "solidcraft-step-worker-avx2.exe", V3) } else { None },
-+    )?;
-+    let _span = solidcraft_profile::span("import", "step.worker").arg("target", target);
-+    let bytes = exchange(&exe, store.identity(), text, key, budget).ok()?;
-+    if watch::cancelled() {
-+        return None;
-+    }
-+    let result = store::decode(&bytes).ok()?;
-+    if watch::cancelled() {
-+        return None;
-+    }
-+    store.write(key, &bytes);
-+    Some(result)
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    #[test]
-+    fn step_worker_checks_cpu_and_can_stay_in_process() {
-+        let vendor = |bytes: &[u8; 12]| {
-+            CpuVendor::from_cpuid(CpuidResult {
-+                eax: 0,
-+                ebx: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-+                edx: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-+                ecx: u32::from_le_bytes(bytes[8..].try_into().unwrap()),
-+            })
-+        };
-+        let amd = vendor(b"AuthenticAMD");
-+        let intel = vendor(b"GenuineIntel");
-+        assert_eq!(amd, CpuVendor::Amd);
-+        assert_eq!(intel, CpuVendor::Intel);
-+        let yes = || Some(());
-+        let no = || None;
-+        assert_eq!(choose_worker(amd, yes, yes), Some(((), "znver2")));
-+        assert_eq!(choose_worker(amd, no, yes), Some(((), "x86-64-v3")));
-+        assert_eq!(choose_worker(intel, yes, yes), Some(((), "x86-64-v3")));
-+        assert_eq!(choose_worker(intel, yes, no), None);
-+        assert_eq!(choose_worker(CpuVendor::Other, no, no), None);
-+        let here = std::env::current_exe().unwrap();
-+        assert!(pinned(&here, "solidcraft-step-worker.exe", None).is_none());
-+        assert!(pinned(&here, "solidcraft-step-worker.exe", Some("wrong")).is_none());
-+    }
-+
-+    #[test]
-+    fn step_worker_refuses_a_wrong_key_truncation_trailing_data_or_excess() {
-+        let key = "a".repeat(64);
-+        let data = [key.as_bytes(), &3_u64.to_le_bytes(), b"abc"].concat();
-+        assert_eq!(response(data.as_slice(), &key, 3).unwrap(), b"abc");
-+        assert!(response(data.as_slice(), &"b".repeat(64), 3).is_err());
-+        assert!(response(&data[..74], &key, 3).is_err());
-+        assert!(response([data.as_slice(), b"!"].concat().as_slice(), &key, 4).is_err());
-+        assert!(response(data.as_slice(), &key, 2).is_err());
-+    }
-+}

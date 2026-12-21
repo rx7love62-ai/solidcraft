@@ -181,7 +181,7 @@ index 48eb565f2aa82162ef307dce34503a52aa48b0c2..8d634921d5562b2c0a9e96af5ea56169
          let mut prepared = PreparedBodies::default();
          let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
 diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
-index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01999cafb8 100644
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..68a7b3f006017f9bbe3472f70a8a13d01ab21e9c 100644
 --- a/crates/engine/src/drawing_view_lines.rs
 +++ b/crates/engine/src/drawing_view_lines.rs
 @@ -7,6 +7,7 @@
@@ -219,7 +219,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      shown: &ShownSet,
      frame: &ViewFrame,
      request: &LineRequest,
-@@ -284,44 +285,68 @@ fn meshed(
+@@ -284,44 +285,69 @@ fn meshed(
  ) -> Result<Lines> {
      let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
      let started = web_time::Instant::now();
@@ -245,14 +245,15 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
 -                if let Some(slot) = placement.visibility.get_mut(*edge) {
 -                    *slot = false;
 +    let of = exact::MeshesOf::new(shown, placed, model_chord_mm, tangent_edges);
-+    let want_hidden = hidden || reference_hidden;
++    let has_reference = shown.bodies.iter().any(|body| body.reference);
++    let want_hidden = hidden || (has_reference && reference_hidden);
 +    // A section can clip its edges and a reference can change which parts hide others.
 +    // Only a plain model view uses the saved intervals, and only in the state that made them.
 +    let cacheable = shown.section_edges.is_empty()
 +        && shown.cut.is_empty()
 +        && shown.uncut.is_none()
 +        && shown.closed.is_none()
-+        && !shown.bodies.iter().any(|body| body.reference)
++        && !has_reference
 +        && prepared.serves(&shown.state);
 +    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
 +    let saved = key.as_ref().and_then(|key| prepared.projection(key));
@@ -321,7 +322,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
      let mut covered = 0;
      for line in &drawing.lines {
-@@ -339,14 +364,14 @@ fn meshed(
+@@ -339,14 +365,14 @@ fn meshed(
      // that short of the corner.
      let join = 2.0 * drawing.eps;
      let runs: Vec<(Owner, Vec<(bool, Vec<Vec2>)>)> = by_owner.into_iter().map(|(owner, stretches)| (owner, chain(&stretches, join))).collect();
@@ -339,7 +340,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
              Origin::Silhouette(face) => Source::Silhouette { face: face as usize },
          };
          let arc = arcs.get(&owner);
-@@ -370,9 +395,9 @@ fn meshed(
+@@ -370,9 +396,9 @@ fn meshed(
          out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, pieces });
      }
      let stats = Stats {
@@ -352,7 +353,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          segments: drawing.segments,
          prepare_ms,
          projection_ms: drawing.projection_ms,
-@@ -548,7 +573,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
+@@ -548,7 +574,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
  /// view, as that arc in the view's plane coordinates, by owner. `planar_edges` is asked only for
  /// curved edges, and once for the placements of one shared mesh turned the same way: a part placed
  /// again that way only shifts on the view's plane.
@@ -361,7 +362,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut curved: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
      for (owner, pieces) in runs {
          if let Origin::Edge(edge) = owner.origin
-@@ -557,7 +582,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+@@ -557,7 +583,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
              curved.entry(owner.placement).or_default().insert(edge as usize);
          }
      }
@@ -370,7 +371,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
      let mut classes: BTreeMap<(usize, [u64; 9]), (u32, BTreeSet<usize>)> = BTreeMap::new();
      for (&placement, edges) in &curved {
          if let Some(key) = class(placement) {
-@@ -576,7 +601,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
+@@ -576,7 +602,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
      let mut out = HashMap::new();
      for (&placement, edges) in &curved {
          let Some((first, arcs)) = class(placement).and_then(|key| found.get(&key)) else { continue };
@@ -379,7 +380,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          let shift = shift(&here.transform) - shift(&there.transform);
          let Some(by) = Similarity2::new(1.0, 0.0, Vec2::new(shift.dot(basis.x), shift.dot(basis.y))) else { continue };
          for edge in edges {
-@@ -1102,7 +1127,8 @@ mod tests {
+@@ -1102,7 +1128,8 @@ mod tests {
      fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
          let (set, frame, request) = asked(s, view, tangent_edges);
          let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
@@ -389,7 +390,7 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
          (exact, mesh)
      }
  
-@@ -1130,10 +1156,92 @@ mod tests {
+@@ -1130,10 +1157,97 @@ mod tests {
          let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
          assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
          assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
@@ -412,6 +413,11 @@ index 2cb9533bcbc2e1777c313071cc592aaca0024006..cbba582b439bd673c0bdfd6130774e01
 +            lines_with(&s, &set, &frame, &LineRequest { hidden, ..request }, &budget, prepared, "test").unwrap()
 +        };
 +        let mut prepared = PreparedBodies::default();
++        // A reference-only style on a model-only view must not precompute hidden intervals.
++        let reference_only = LineRequest { hidden: false, reference_hidden: true, ..request };
++        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &mut prepared, "test").unwrap();
++        assert_eq!(visible.lines, draw(false, &mut PreparedBodies::default()).lines);
++        prepared.rest();
 +        let first = draw(true, &mut prepared);
 +        assert_eq!(first.made.provenance(), "mesh_projection");
 +        assert!(!edges(&first, Some(Visibility::Hidden)).is_empty());

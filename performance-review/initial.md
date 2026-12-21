@@ -18,13 +18,13 @@ Create a box and a translated occurrence. Prepare three views with tangent edges
 
 All three focused tests passed. Two placements used one mesh. Three requests with tangent edges off, on and off shared the same mesh allocation with the cache. The fresh and shared paths agreed on projection byte counts, triangle counts and edge flags. Dropping the cache left the live geometry intact.
 
-The combined drawing changes passed 1,650 tests on 0.68.0 with 0 failures and 4 ignored probes. All 12 focused checks passed again in a separate filtered run. Workspace Clippy passed with warnings denied. I stopped the broader workspace test build at stage 17 of 20 to limit disk and memory usage. The full CI suite remains unverified.
+On Windows x64, the four drawing proposals together passed 1,651 engine tests on 0.68.0 and the same 1,651 on 0.69.0. Both runs had zero failures and four ignored tests. I used the drawing and mesh filters. These results cover local regression tests. Full workspace CI remains unverified.
 
 Unique parts still need tessellation. The checks establish shared allocations and equivalent output. They do not measure peak process memory or time to first touch.
 
 ## Apply to a clean checkout
 
-Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). The individual patch applied, reversed and reapplied cleanly. I also checked the combined patch for all five proposals. I started on 0.68.0 at `c82cfd7df3`. The 0.69.0 release merge left all 14 source paths in this series unchanged. I applied the patches to 0.69.0, compared the contents with the tested sources and found no conflicts.
+Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). I checked the source patch in both directions, reapplied it and compared its files byte for byte. The combined patch also applies to the upstream snapshot at `cbdb443303`.
 
 Download the [source patch](initial.patch) into the checkout. Its SHA-256 is `a5638448dd53aa104e8c8c4fcf080a1523de0628c1051465fa539a5161e7578f`.
 

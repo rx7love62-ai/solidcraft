@@ -6,7 +6,7 @@ Related to [the original drawing report](https://github.com/tangency-labs/solidc
 
 ## Work avoided
 
-Measure the staged section once. Moving the origin on paper leaves the cut unchanged. Pass the complete result to the existing section cache after successful creation. On the first drawing the cache checks the section line, source state and visible bodies again.
+Measure the staged section once. Moving the origin on paper leaves the cut unchanged. Keep the measured result private until the outer command commits. A rejection, cancellation or early return drops the candidate without displacing an earlier cut. On the first drawing the cache checks the section line, source state and visible bodies again.
 
 The shortcut requires an automatically updated drawing, resolved placement and no pending moves. Partial cuts and failures keep the normal retry path. Changing the cutting line invalidates the prepared result. A cancelled command must leave both the drawing and prepared cache unchanged.
 
@@ -16,22 +16,22 @@ Count whole section passes in the command and first drawing together. The expect
 
 ## Local results
 
-All three focused tests passed. The counter recorded one whole section pass through the first drawing for each of the full, half and offset cases. Each resulting scene matched a fresh build byte for byte. Editing before the first drawing forced a new cut. Cancellation left the original drawing intact.
+All four focused tests passed. The new regression seeds the cache with a previous section, cancels after measurement and checks the drawing, old entry and absence of pending work. The counter recorded one whole section pass through the first drawing for each of the full, half and offset cases. Each resulting scene matched a fresh build byte for byte. Editing before the first drawing forced a new cut. Cancellation left the original drawing intact.
 
-The combined drawing changes passed 1,650 tests on 0.68.0 with 0 failures and 4 ignored probes. All 12 focused checks passed again in a separate filtered run. Workspace Clippy passed with warnings denied. I stopped the broader workspace test build at stage 17 of 20 to limit disk and memory usage. The full CI suite remains unverified.
+On Windows x64, the four drawing proposals together passed 1,651 engine tests on 0.68.0 and the same 1,651 on 0.69.0. Both runs had zero failures and four ignored tests. I used the drawing and mesh filters. These results cover local regression tests. Full workspace CI remains unverified.
 
 A whole section pass can contain many solid operations. The counter measures passes, so it cannot establish an end-to-end time ratio.
 
 ## Apply to a clean checkout
 
-Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). The individual patch applied, reversed and reapplied cleanly. I also checked the combined patch for all five proposals. I started on 0.68.0 at `c82cfd7df3`. The 0.69.0 release merge left all 14 source paths in this series unchanged. I applied the patches to 0.69.0, compared the contents with the tested sources and found no conflicts.
+Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). I checked the source patch in both directions, reapplied it and compared its files byte for byte. The combined patch also applies to the upstream snapshot at `cbdb443303`.
 
-Download the [source patch](reuse.patch) into the checkout. Its SHA-256 is `da5c82a768e5af47f27df1a4657419b277e153a8f0c7871db5f79224d44d65c6`.
+Download the [source patch](reuse.patch) into the checkout. Its SHA-256 is `b19ef26d38cb16fb47fc666063f0123937e847a4a39f1ea0ede2104a8b9fe6c9`.
 
 ```powershell
 git apply --check reuse.patch
 git apply reuse.patch
-cargo test --locked --config profile.test.package.solidcraft-engine.opt-level=0 -p solidcraft-engine --lib -- a_new_sections_cut_reaches_its_first_drawing editing_a_section_before_its_first_drawing_discards_the_original_cut cancelling_a_new_section_leaves_no_cut_for_the_first_drawing
+cargo test --locked --config profile.test.package.solidcraft-engine.opt-level=0 -p solidcraft-engine --lib -- a_new_sections_cut_reaches_its_first_drawing editing_a_section_before_its_first_drawing_discards_the_original_cut cancelling_a_new_section_leaves_no_cut_for_the_first_drawing a_late_cancel_preserves_the_previous_section_cache
 ```
 
 To run the larger drawing regression set, use `cargo test --locked --config profile.test.package.solidcraft-engine.opt-level=0 -p solidcraft-engine --lib -- --test-threads=4 drawing mesh_lines::`.
@@ -42,3 +42,4 @@ To run the larger drawing regression set, use `cargo test --locked --config prof
 - `crates/engine/src/drawing_scene.rs`
 - `crates/engine/src/drawing_scene_tests.rs`
 - `crates/engine/src/drawing_view.rs`
+- `crates/engine/src/lib.rs`

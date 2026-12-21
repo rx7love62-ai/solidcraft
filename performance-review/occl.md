@@ -16,17 +16,17 @@ Force the mesh path, retire the scene, then switch visibility off and on. Check 
 
 ## Local results
 
-All three `mesh_intervals_` tests passed. After a hidden-line projection, switching the mode off and back on required zero mesh scene rebuilds while the intervals were retained. Lines, covered flags and projection statistics matched fresh results. Eviction and changes to the view or model forced fresh work.
+All three `mesh_intervals_` tests passed. A reference-only hidden-line preference on a sheet without reference bodies now leaves the first visible projection alone. The regression checks that the first real hidden-line request still has to build its intervals. After a hidden-line projection, switching the mode off and back on required zero mesh scene rebuilds while the intervals were retained. Lines, covered flags and projection statistics matched fresh results. Eviction and changes to the view or model forced fresh work.
 
-The combined drawing changes passed 1,650 tests on 0.68.0 with 0 failures and 4 ignored probes. All 12 focused checks passed again in a separate filtered run. Workspace Clippy passed with warnings denied. I stopped the broader workspace test build at stage 17 of 20 to limit disk and memory usage. The full CI suite remains unverified.
+On Windows x64, the four drawing proposals together passed 1,651 engine tests on 0.68.0 and the same 1,651 on 0.69.0. Both runs had zero failures and four ignored tests. I used the drawing and mesh filters. These results cover local regression tests. Full workspace CI remains unverified.
 
 The first hidden-line calculation still runs. Reuse depends on the view remaining eligible and its intervals fitting the budget.
 
 ## Apply to a clean checkout
 
-Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). The individual patch applied, reversed and reapplied cleanly. I also checked the combined patch for all five proposals. I started on 0.68.0 at `c82cfd7df3`. The 0.69.0 release merge left all 14 source paths in this series unchanged. I applied the patches to 0.69.0, compared the contents with the tested sources and found no conflicts.
+Base revision [201c9b5c48](https://github.com/tangency-labs/solidcraft/commit/201c9b5c48b2152d06dd20e73df838708d1becda). I checked the source patch in both directions, reapplied it and compared its files byte for byte. The combined patch also applies to the upstream snapshot at `cbdb443303`.
 
-Download the [source patch](occl.patch) into the checkout. Its SHA-256 is `97a132ea487b500fd7e6a51247285d7d58c701aa270afa5af2a7db149ab77a81`.
+Download the [source patch](occl.patch) into the checkout. Its SHA-256 is `b5c281dee49a0b076c0ae6f819999c138c1cc94684291b0b8cee91389db842b2`.
 
 ```powershell
 git apply --check occl.patch

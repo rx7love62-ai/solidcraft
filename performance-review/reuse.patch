@@ -1,5 +1,5 @@
 diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
-index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a7e7bfed2 100644
+index 0a4457ace3f02cdf0bf07507d27a54172d422a25..29d80df46fd7de1f051ded64fe60474f35eb088f 100644
 --- a/crates/engine/src/cmd/drawing_view.rs
 +++ b/crates/engine/src/cmd/drawing_view.rs
 @@ -2717,17 +2717,23 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
@@ -79,17 +79,26 @@ index 0a4457ace3f02cdf0bf07507d27a54172d422a25..bc1fc56c39f37e8aaff9a3e7d2a7148a
 +    let placed = crate::drawing_view::placed(&resolved, Ok(bounds), centre, SECTION)?;
 +    let reply = created_at(s, SECTION, id, false, placed)?;
 +    if let (Some(cut), Some(section)) = (&resolved.cut, section) {
-+        crate::drawing_scene::keep_new_section(s, staged.id, id, cut, section);
++        crate::drawing_scene::stage_new_section(s, staged.id, id, cut, section);
 +    }
 +    Ok(reply)
  }
  
  /// The reply for view `id`, just made by `cmd`: its sheet, its scale (`fitted` when worked out),
 diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
-index b104113f19dee383dcc0ff9719895ddf294581df..85028015dd93d005be9bd3e457fbdc185102c721 100644
+index b104113f19dee383dcc0ff9719895ddf294581df..7bb384d8421585eb57ed444caca15805b9820d0e 100644
 --- a/crates/engine/src/drawing_scene.rs
 +++ b/crates/engine/src/drawing_scene.rs
-@@ -5421,12 +5421,31 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
+@@ -3710,6 +3710,8 @@ pub struct Cache {
+     prepared: Option<Box<PreparedBodies>>,
+     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
+     section_prepared: SectionCaches,
++    /// Held only between building a new section and accepting or rolling back its command.
++    pub(crate) staged_section: Option<Box<StagedSection>>,
+     last: Option<Assembled>,
+     /// The world state a deferred drawing may draw from: its last [`update`].
+     updated: Option<Arc<ModelState>>,
+@@ -5421,12 +5423,52 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
  /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
  /// here, so each says the same of a view.
  fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
@@ -106,19 +115,40 @@ index b104113f19dee383dcc0ff9719895ddf294581df..85028015dd93d005be9bd3e457fbdc18
 +    }
 +}
 +
-+/// Lend the new view's cut to its first draw. The ordinary section cache checks the line, source
-+/// state and visible bodies again. No paper lines or view status have been computed yet.
-+pub(crate) fn keep_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
++pub(crate) struct StagedSection {
++    drawing: u64,
++    id: u64,
++    cut: Cut,
++    measured: MeasuredSection,
++}
++
++#[cfg(test)]
++thread_local! {
++    static CANCEL_STAGED_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// The outer command can still reject the edit. Leave the live cache and its eviction order alone.
++pub(crate) fn stage_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
++    s.drawing_scenes.staged_section = Some(Box::new(StagedSection { drawing, id, cut: cut.clone(), measured }));
++    #[cfg(test)]
++    if CANCEL_STAGED_SECTION.replace(false) {
++        solidcraft_doc::progress::current().unwrap().cancel();
++    }
++}
++
++/// Lend only a committed cut to its first draw. A nested command can still be rolled back by its caller.
++pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
      let cache = &mut s.drawing_scenes;
 -    if cache.drawing != Some(d.id) {
 -        cache.take_kept(d.id);
 -        cache.drawing = Some(d.id);
-+    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) || solidcraft_kernel::watch::cancelled() {
++    let StagedSection { drawing, id, cut, measured } = staged;
++    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) {
 +        return;
      }
 -    keep_what_shows_the_same(s, on, state);
 +    cache.select_drawing(drawing);
-+    let mut section = cache.section_prepared.take(id, cut);
++    let mut section = cache.section_prepared.take(id, &cut);
 +    section.measured = Some(measured);
 +    cache.section_prepared.keep(id, section);
 +    cache.keep_within(SHEET_KEPT_BYTES);
@@ -126,10 +156,10 @@ index b104113f19dee383dcc0ff9719895ddf294581df..85028015dd93d005be9bd3e457fbdc18
  
  /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
 diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
-index 12e82e14d3e08c0b1a00d149a165c82751474c87..9567e08c9d076b13de2a572fa491edd37cb54ca9 100644
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..0eabdfec6c0e7f5cc940a5b456f10cdb4d897688 100644
 --- a/crates/engine/src/drawing_scene_tests.rs
 +++ b/crates/engine/src/drawing_scene_tests.rs
-@@ -4903,6 +4903,66 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+@@ -4903,6 +4903,86 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
      ids::decode(made["view"].as_str().unwrap()).unwrap()
  }
  
@@ -193,6 +223,26 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..9567e08c9d076b13de2a572fa491edd3
 +    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
 +}
 +
++/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
++#[test]
++fn a_late_cancel_preserves_the_previous_section_cache() {
++    let (mut s, _, [front, _]) = front_and_top();
++    let previous = add_full_section(&mut s, front, 30.0);
++    let before = s.drawing("test").unwrap().clone();
++    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
++    assert_eq!(kept(&s), vec![previous]);
++    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
++    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
++    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
++    CANCEL_STAGED_SECTION.set(true);
++    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
++    assert!(!CANCEL_STAGED_SECTION.replace(false));
++    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
++    assert_eq!(s.drawing("test").unwrap(), &before);
++    assert!(s.drawing_scenes.staged_section.is_none());
++    assert_eq!(kept(&s), vec![previous]);
++}
++
  /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
  /// the section drawn longest ago first and of the design's own store last, of each kind in turn
  /// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.
@@ -232,3 +282,26 @@ index ca20855fada839b1a899edd9e680b110db650e27..14ba4ee0ba8eb18c9e3d089ee4e99481
      let offset = cut.line.kind().cuts_by_region();
      let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
      let mut state = ModelState::clone(&set.state);
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index cc9142b9b58b5e280544affc6154b7ed7e051b95..6d0e1ccfdca4618b69bbfa28b9ef76ee4a6916f7 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -5917,6 +5917,8 @@ impl Session {
+             None => (spec.run)(self, params).map(|v| (v, None)),
+         }));
+         drop(scope);
++        // Keep the candidate local across post-command checks. Even an early error drops it.
++        let staged_section = self.drawing_scenes.staged_section.take();
+         let r = match r {
+             Ok(r) => r,
+             Err(p) => {
+@@ -6277,6 +6279,9 @@ impl Session {
+         // A finished command gave out the ids below the counter it left; a failed one gave out
+         // none, and its design went back with the counter it had.
+         if outermost && result.is_ok() {
++            if let Some(section) = staged_section {
++                drawing_scene::finish_new_section(self, *section);
++            }
+             self.issued_ids = self.issued_ids.max(self.doc.next_id);
+         }
+         // What undo or redo offered from its step was for the evaluation just made.
