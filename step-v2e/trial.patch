@@ -1,0 +1,4153 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 37f2e67ff2f14e26f608e886613f36d06523462d..86b934320454451a11f55afcbc63e661d23a817f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7252,6 +7252,7 @@ dependencies = [
+  "gethostname",
+  "gltf",
+  "log",
++ "memchr",
+  "pdf-writer",
+  "pgp",
+  "png",
+diff --git a/crates/io/Cargo.toml b/crates/io/Cargo.toml
+index 4ec44ca0df62d5836c6b069a686c530518499e7d..a155096611fc7fa362fd3d3ceb52ac722b1b1728 100644
+--- a/crates/io/Cargo.toml
++++ b/crates/io/Cargo.toml
+@@ -57,6 +57,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
+ sha2 = { workspace = true }
+ chardetng = { workspace = true }
+ encoding_rs = { workspace = true }
++# Runtime-dispatched delimiter search for the STEP text reader.
++memchr = { version = "2" }
+ # FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
+ solidcraft-cadmpeg = { workspace = true }
+ # Sheet PNGs (src/paper/png.rs).
+diff --git a/crates/io/src/lib.rs b/crates/io/src/lib.rs
+index bb51c3c01dcbc5c93962fa7951da6e13878fde84..c50afc0289f0f5cdfeb16ed0c539baa65d2accdf 100644
+--- a/crates/io/src/lib.rs
++++ b/crates/io/src/lib.rs
+@@ -699,22 +699,23 @@ fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+ fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+     let mut rest = bytes;
+     std::iter::from_fn(move || {
+-        let find =
+-            |from: usize, pattern: &[u8]| rest.get(from..)?.windows(pattern.len()).position(|w| w == pattern).map(|at| from + at + pattern.len());
+         let end = match rest {
+             [] => return None,
+             [b'\'', ..] => {
+                 let mut at = 1;
+                 loop {
+-                    match find(at, b"'") {
++                    match rest.get(at..).and_then(|s| memchr::memchr(b'\'', s)).map(|i| at + i + 1) {
+                         Some(next) if rest.get(next) == Some(&b'\'') => at = next + 1,
+                         Some(next) => break next,
+                         None => break rest.len(),
+                     }
+                 }
+             }
+-            [b'/', b'*', ..] => find(2, b"*/").unwrap_or(rest.len()),
+-            _ => (1..rest.len()).find(|&at| rest.get(at) == Some(&b'\'') || rest.get(at..at + 2) == Some(b"/*")).unwrap_or(rest.len()),
++            [b'/', b'*', ..] => rest.get(2..).and_then(|s| memchr::memmem::find(s, b"*/")).map_or(rest.len(), |i| i + 4),
++            // Look for the next string or comment in one scan. A slash alone is ordinary text.
++            _ => memchr::memchr2_iter(b'\'', b'/', rest)
++                .find(|&i| i != 0 && (rest.get(i) == Some(&b'\'') || rest.get(i + 1) == Some(&b'*')))
++                .unwrap_or(rest.len()),
+         };
+         let (piece, after) = rest.split_at_checked(end).unwrap_or((rest, &[]));
+         rest = after;
+@@ -3725,6 +3726,15 @@ mod tests {
+         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
+     }
+ 
++    #[test]
++    fn step_text_scans_across_slashes_doubled_quotes_and_unclosed_comments() {
++        let bytes: &[u8] = b"/a//b/'i''j'/* '/' *//z/*open'";
++        let pieces: Vec<_> = step_pieces(bytes).collect();
++        assert_eq!(pieces, [&b"/a//b/"[..], b"'i''j'", b"/* '/' */", b"/z", b"/*open'"]);
++        let long = [b"01234567".repeat(256).as_slice(), b"/", b"''", b"/*", b"/"].concat();
++        assert_eq!(step_pieces(&long).map(<[u8]>::len).collect::<Vec<_>>(), [2049, 2, 3]);
++    }
++
+     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
+     /// with a note naming it; when every body asked for is a mesh, the refusal names them.
+     #[test]
+diff --git a/crates/kernel-solidcore/src/native.rs b/crates/kernel-solidcore/src/native.rs
+index 28876819dcd3533ef6df7754d347026677c19660..8fa95a5f50fa3921f291d3facd4bbdb702d931aa 100644
+--- a/crates/kernel-solidcore/src/native.rs
++++ b/crates/kernel-solidcore/src/native.rs
+@@ -446,28 +446,31 @@ pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidc
+ pub(crate) fn smlib_record_ordered(
+     record: &solidcore_record::brep::Brep,
+ ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+-    smlib_record_ordered_with(record, false)
++    let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
++    let brep = smlib_record_with(record, false)?;
++    let order = numbering(record, &brep);
++    Ok((brep, order))
+ }
+ 
+-/// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`
+-/// ([`solidcraft_smlib::Brep::from_record_enclosing_first`]).
+-pub(crate) fn smlib_record_ordered_with(
+-    record: &solidcore_record::brep::Brep,
+-    enclosing_first: bool,
+-) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+-    let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
+-    let brep = if enclosing_first {
++/// Import the record without exporting it to determine its numbering. The STEP reader
++/// needs the canonical record itself and can verify the numbering on that same export.
++pub(crate) fn smlib_record_with(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> Result<solidcraft_smlib::Brep> {
++    if enclosing_first {
+         solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+     } else {
+         solidcraft_smlib::Brep::from_record(record, true)
+     }
+-    .map_err(|e| crate::smlib_error("SMLib", e))?;
+-    let order = numbering(record, &brep);
+-    Ok((brep, order))
++    .map_err(|e| crate::smlib_error("SMLib", e))
+ }
+ 
+-/// Where SMLib's faces and edges of `brep` (imported from `record`) are in the record's order:
+-/// `None` where SMLib's export does not number them as the record does.
++/// The order whose faces and edges match the input record.
++pub(crate) enum Numbering {
++    Canonical,
++    Smlib,
++}
++
++/// Compare an existing export with the record SMLib imported. The caller can use just
++/// the face permutation without copying the order or any geometry.
+ ///
+ /// SMLib's export is in canonical order, and `order` says where SMLib's own face and edge `i`
+ /// went in it. Where the canonical record numbers them as `record` does, `order` maps SMLib's
+@@ -475,15 +478,25 @@ pub(crate) fn smlib_record_ordered_with(
+ /// SMLib's faces and edges in the record's order, and canonical order can list them otherwise,
+ /// a tube's seam edges among them): the export put back in SMLib's order then numbers them as
+ /// `record` does, and SMLib's face and edge `i` are the record's `i`.
++pub(crate) fn numbering_from_export(
++    record: &solidcore_record::brep::Brep,
++    back: &solidcore_record::brep::Brep,
++    order: &solidcraft_smlib::history::Order,
++) -> Option<Numbering> {
++    if same_numbering(record, back) {
++        return Some(Numbering::Canonical);
++    }
++    let reordered = in_smlib_order(back, order)?;
++    same_numbering(record, &reordered).then_some(Numbering::Smlib)
++}
++
++/// Where each of SMLib's faces and edges is in the given record, when verified.
+ fn numbering(record: &solidcore_record::brep::Brep, brep: &solidcraft_smlib::Brep) -> Option<solidcraft_smlib::history::Order> {
+     match brep.to_native_ordered() {
+-        Ok((back, order)) => {
+-            if same_numbering(record, &back) {
+-                return Some(order);
+-            }
+-            let in_smlib_order = in_smlib_order(&back, &order)?;
+-            same_numbering(record, &in_smlib_order).then(solidcraft_smlib::history::Order::default)
+-        }
++        Ok((back, order)) => Some(match numbering_from_export(record, &back, &order)? {
++            Numbering::Canonical => order,
++            Numbering::Smlib => Default::default(),
++        }),
+         Err(e) => {
+             log::debug!(target: "smlib", "no order for an operand: {e}");
+             None
+diff --git a/crates/kernel-solidcore/src/step_in/checks.rs b/crates/kernel-solidcore/src/step_in/checks.rs
+index 702925cd2589a6e9f5023c0edea470b12487b21d..6f1f041d468d1302f9b18681f88fdc6da2f2f514 100644
+--- a/crates/kernel-solidcore/src/step_in/checks.rs
++++ b/crates/kernel-solidcore/src/step_in/checks.rs
+@@ -56,6 +56,9 @@ pub(super) struct Heals {
+     /// Heal nothing: the preference is off ([`crate::heals_tolerance_defects`]), and the parts
+     /// stay as read, with what their checks found.
+     pub as_read: bool,
++    /// Synchronous desktop reads may have started a source heal on a spare conversion lane.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub early: Option<Arc<parallel::EarlyHeals>>,
+     /// Each body of the import, by its index: its item and placement.
+     pub instances: Vec<(u64, M4)>,
+     /// The file's colours, for the healed parts' faces.
+@@ -193,7 +196,13 @@ fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals:
+         Outcome::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
+         Outcome::Passes | Outcome::CouldNotRun(_) => return ItemHeal::default(),
+     };
+-    let (healed, note, kept, face_source) = match parallel::heal(part, item, Some(&own)) {
++    // Reuse only the source operation. The reader has now seen every placement and the
++    // ordinary placement checks below can still veto the replacement for the whole item.
++    #[cfg(not(target_arch = "wasm32"))]
++    let early = heals.early.as_ref().and_then(|earlier| earlier.take(item, jobs, outcomes, of, &own));
++    #[cfg(target_arch = "wasm32")]
++    let early = None;
++    let (healed, note, kept, face_source) = match early.unwrap_or_else(|| parallel::heal(part, item, Some(&own))) {
+         parallel::Healed::Kept(healed, note, kept, face_source) => (healed, note, kept, face_source),
+         parallel::Healed::NotKept => return ItemHeal::default(),
+         parallel::Healed::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
+@@ -386,7 +395,11 @@ fn run(
+         solidcraft_smlib::stop::scoped(over, || {
+             own.within(|| {
+                 crate::validation::within(scope, || {
+-                    let outcomes = crate::par::map_on_threads(jobs, workers.max(1), |job| {
++                    #[cfg(not(target_arch = "wasm32"))]
++                    let lanes = workers.saturating_sub(heals.early.as_ref().map_or(0, |early| early.running()));
++                    #[cfg(target_arch = "wasm32")]
++                    let lanes = workers;
++                    let outcomes = crate::par::map_on_threads(jobs, lanes.max(1), |job| {
+                         let outcome = check(job);
+                         shared.item_finished();
+                         outcome
+@@ -400,6 +413,10 @@ fn run(
+         })
+     }));
+     let mut settled = settled.unwrap_or_else(|_| Settled { issues: Arc::default(), stopped: true, heals: None });
++    #[cfg(not(target_arch = "wasm32"))]
++    if let Some(early) = &heals.early {
++        early.discard_remaining();
++    }
+     // A Cancel can arrive after the last check returned but before this settlement: the run is
+     // stopped, and nothing it found is kept.
+     if shared.stop.is_stopped() {
+diff --git a/crates/kernel-solidcore/src/step_in/mod.rs b/crates/kernel-solidcore/src/step_in/mod.rs
+index bfbed4956bc26a3bb41d3b41814b8a1f0bbe71ee..b98d1a27074a63515f3e92bcb241c2a8e16349d4 100644
+--- a/crates/kernel-solidcore/src/step_in/mod.rs
++++ b/crates/kernel-solidcore/src/step_in/mod.rs
+@@ -536,8 +536,11 @@ impl Reader {
+     }
+ 
+     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
+-    /// items for progress.
+-    fn index(&mut self) {
++    /// items for progress. Return the product definitions in id order and whether any
++    /// record can link material or validation data to a representation.
++    fn index(&mut self) -> (Vec<u64>, bool) {
++        let mut products = Vec::new();
++        let mut has_property_link = false;
+         let ex = self.ex.clone();
+         let ex = &*ex;
+         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
+@@ -556,6 +559,10 @@ impl Reader {
+         let mut solid_items = 0;
+         // The entity map is ordered by id: one walk visits each entity once, in id order.
+         for (&id, e) in &ex.entities {
++            // Both property readers look through all records of a complex instance.
++            if !has_property_link && e.is_complex() && e.has("PROPERTY_DEFINITION_REPRESENTATION") {
++                has_property_link = true;
++            }
+             if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+                 solid_items += 1;
+             }
+@@ -569,6 +576,7 @@ impl Reader {
+             let p = e.params();
+             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+             match e.name() {
++                "PRODUCT_DEFINITION" => products.push(id),
+                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
+                     if let Some(d) = rf(2) {
+                         pds.insert(id, d);
+@@ -582,6 +590,7 @@ impl Reader {
+                     }
+                 }
+                 "PROPERTY_DEFINITION_REPRESENTATION" => {
++                    has_property_link = true;
+                     if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
+                         property_reps.insert(property, representation);
+                     }
+@@ -775,6 +784,7 @@ impl Reader {
+                 self.once = once;
+             }
+         }
++        (products, has_property_link)
+     }
+ 
+     /// First colour reachable from a style list (bounded search).
+@@ -1366,7 +1376,25 @@ impl Reader {
+                         *slot = Some(self.bodies.len());
+                     }
+                     let color = self.colors.get(&item).copied();
+-                    let body = dress_with(&self.colors, &self.color_names, &self.opacity, body, item, &face_origin);
++                    // Paint and face identities come solely from the item and the ordered face
++                    // origins. Never reuse these on a placement that changed the face order.
++                    let original = self.shown.get(&item).map(|(shared, _)| &shared.original);
++                    let body = if let Some(first) = original.filter(|first| {
++                        first.face_sources().is_some_and(|sources| {
++                            sources.len() == face_origin.len()
++                                && sources.iter().zip(&face_origin).all(|(source, expected)| {
++                                    matches!(source, Some(crate::FaceSource::Imported { item: id, face, payload_sha256: None, producer: None })
++                                    if *id == item && face == expected)
++                                })
++                        })
++                    }) {
++                        let mut body = body.with_color(color);
++                        body.paint = first.paint.clone();
++                        body.regularization_protected |= body.paint().is_some_and(|paint| !paint.faces.is_empty());
++                        body.with_face_sources(first.face_sources.clone())
++                    } else {
++                        dress_with(&self.colors, &self.color_names, &self.opacity, body, item, &face_origin)
++                    };
+                     // Every instance of a part placed more than once shows its first instance's
+                     // mesh, placed (the first one too: meshing its own would mesh the part twice).
+                     let body = match self.shown.get(&item) {
+@@ -2460,19 +2488,18 @@ impl LiveReading {
+         };
+         let mut rd = Reader::new(ex.clone(), workers);
+         rd.watch = watch.clone();
+-        solidcraft_profile::scope("import", "step.index", || rd.index());
+-        // The figures the file states for its parts are about whole parts: a read of one body
+-        // occurrence does not check them.
+-        if body_index.is_none() {
+-            rd.stated = solidcore_step::validation::read(&ex);
++        let (mut roots, has_property_link) = solidcraft_profile::scope("import", "step.index", || rd.index());
++        if has_property_link {
++            // Stated figures refer to whole parts. A read of one occurrence does not check them.
++            if body_index.is_none() {
++                rd.stated = solidcore_step::validation::read(&ex);
++            }
++            rd.read_materials();
+         }
+-        rd.read_materials();
+         // Roots: product definitions that are nobody's component.
+         let child_pds: HashSet<u64> =
+             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
+-        let mut roots: Vec<u64> =
+-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
+-        roots.sort();
++        roots.retain(|id| !child_pds.contains(id));
+         let templates = rd.mapped_template_products(&roots);
+         let identity = IDENTITY;
+         let mut tree = Vec::new();
+@@ -2594,7 +2621,7 @@ impl LiveReading {
+     fn finish(mut self) -> Result<StepImport> {
+         let stored = self.stored.take();
+         let over = solidcraft_smlib::stop::current();
+-        let imp = self.finish_checking(over)?;
++        let imp = self.finish_checking(over, true)?;
+         if let Some((store, stored_key)) = stored {
+             store::keep_when_checked(store, stored_key, &imp);
+         }
+@@ -2603,13 +2630,27 @@ impl LiveReading {
+ 
+     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
+     /// started (under `over` too, when given): `ImportReport::checks`.
+-    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
++    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>, _wait_for_checks: bool) -> Result<StepImport> {
+         // Explicit frame-by-frame reads keep their original step size. A desktop caller
+         // finishing the whole read can start independent parts across the next window boundary.
+         #[cfg(not(target_arch = "wasm32"))]
++        let mut early = None;
++        #[cfg(not(target_arch = "wasm32"))]
+         if !self.single && self.rd.plan.len() - self.rd.converted > MAX_WINDOW {
+             let parent = solidcraft_smlib::stop::current();
+             parallel::with_queue(&self.rd.ex.clone(), self.rd.workers, self.rd.converted, |mut queue| {
++                // In a large native shared read the conversion scope already cancels
++                // unfinished checks at shutdown. A running repair belongs to the report.
++                // Do not settle or apply it here. Poll-limited calls retain their order.
++                let check_while_converting = _wait_for_checks
++                    || (self.heal && self.rd.workers >= 12
++                        && !solidcraft_smlib::stop::token().is_some_and(|t| t.polls().is_some()));
++                if check_while_converting
++                    && self.rd.check_parts
++                    && let Some(q) = queue.as_deref_mut()
++                {
++                    early = q.check_ahead(self.heal);
++                }
+                 loop {
+                     if parent.as_ref().is_some_and(|token| token.is_stopped()) {
+                         self.rd.cancelled = true;
+@@ -2657,9 +2698,15 @@ impl LiveReading {
+         } else {
+             checks::Heals {
+                 as_read: false,
++                #[cfg(not(target_arch = "wasm32"))]
++                early,
+                 instances: std::mem::take(&mut rd.instances),
+-                paints: checks::Paints { colors: rd.colors.clone(), color_names: rd.color_names.clone(), opacity: rd.opacity.clone() },
+-                uses: rd.uses.clone(),
++                paints: checks::Paints {
++                    colors: std::mem::take(&mut rd.colors),
++                    color_names: std::mem::take(&mut rd.color_names),
++                    opacity: std::mem::take(&mut rd.opacity),
++                },
++                uses: std::mem::take(&mut rd.uses),
+             }
+         };
+         report.checks = if self.single {
+@@ -2715,7 +2762,7 @@ impl LiveReading {
+     /// still running (`ImportReport::checks`; in the steps before, with no worker threads).
+     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
+         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
+-        let imp = Arc::new(self.finish_checking(None)?);
++        let imp = Arc::new(self.finish_checking(None, false)?);
+         if let Some(key) = key {
+             remember(key, heal, &imp, small);
+         }
+diff --git a/crates/kernel-solidcore/src/step_in/parallel.rs b/crates/kernel-solidcore/src/step_in/parallel.rs
+index 9e1639abe8dd8c016a6cd138de45f47a48407ea5..d4b61849e87b19e77d774930e19a4ab477c314e2 100644
+--- a/crates/kernel-solidcore/src/step_in/parallel.rs
++++ b/crates/kernel-solidcore/src/step_in/parallel.rs
+@@ -344,7 +344,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
+                     })
+                 };
+                 let (mut part, read) = match solidcraft_smlib::stop::token() {
+-                    Some(token) => solidcore_ops::cancel::within(&token, read),
++                    Some(token) => solidcore_ops::cancel::within_plain_token(&token, read),
+                     None => read(),
+                 }?;
+                 if let Some(note) = missing_note(&part, &read) {
+@@ -406,6 +406,108 @@ pub(super) enum Healed {
+ /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
+ /// runs it when it needs it).
+ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
++    heal_part(part, item, own, false)
++}
++
++// Work ahead on a large failed source only. The two routines read the original
++// record and edit independent kernel copies. If the tolerance heal keeps a body,
++// its new record always gets its own cusp pass. A helper is never required.
++type TolerancePass = crate::Result<Option<(Body, crate::tolerance_heal::ToleranceHeal)>>;
++type CuspPass = crate::Result<Option<(Body, crate::tolerance_heal::CurveCuspHeal)>>;
++
++#[cfg(not(target_arch = "wasm32"))]
++fn should_pair(early: bool, has_own: bool, faces: usize, cpus: usize, counted: bool) -> bool {
++    early && has_own && (192..=1024).contains(&faces) && cpus >= 12 && !counted
++}
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++#[test]
++fn step_early_cusp_work_needs_a_large_checked_source_and_uncounted_budget() {
++    assert!(should_pair(true, true, 192, 12, false));
++    assert!(should_pair(true, true, 1024, 32, false));
++    assert!(!should_pair(false, true, 250, 32, false));
++    assert!(!should_pair(true, false, 250, 32, false));
++    assert!(!should_pair(true, true, 191, 32, false));
++    assert!(!should_pair(true, true, 1025, 32, false));
++    assert!(!should_pair(true, true, 250, 8, false));
++    assert!(!should_pair(true, true, 250, 32, true));
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn pair_heals(
++    part: &Part, own: Option<&crate::CheckFailure>, early: bool,
++) -> (TolerancePass, Option<CuspPass>) {
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use solidcraft_smlib::stop;
++    static BUSY: AtomicUsize = AtomicUsize::new(0);
++    let first = || crate::tolerance_heal::heal_given_check(&part.body, own);
++    if !should_pair(
++        early, own.is_some(), part.face_origin.len(),
++        std::thread::available_parallelism().map_or(1, usize::from),
++        stop::token().is_some_and(|t| t.polls().is_some()),
++    ) || stopped()
++        || BUSY.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err()
++    {
++        return (first(), None);
++    }
++    struct Slot;
++    impl Drop for Slot {
++        fn drop(&mut self) { BUSY.fetch_sub(1, Relaxed); }
++    }
++    let _slot = Slot;
++    let scope = crate::validation::current();
++    let watch = crate::watch::current();
++    let trace = solidcraft_smlib::trace::current();
++    let held = crate::tolerance_heal::held_current();
++    let parent = stop::current();
++    std::thread::scope(|group| {
++        struct Cancel(stop::Stop);
++        impl Drop for Cancel {
++            fn drop(&mut self) { self.0.stop(); }
++        }
++        let cancel = Cancel(stop::Stop::new());
++        let token = cancel.0.clone();
++        let child = crate::par::kernel_thread("step-early-cusps").spawn_scoped(group, move || {
++            let work = || {
++                let _span = solidcraft_profile::span("import", "step.cusp_candidate");
++                crate::guard("STEP early cusp heal", || {
++                    crate::tolerance_heal::heal_curve_cusps_given_check(&part.body, own)
++                })
++            };
++            crate::tolerance_heal::within_held(held, || crate::watch::scoped(watch, || {
++                solidcraft_smlib::trace::scoped(trace, || stop::scoped(parent, || {
++                    token.within(|| crate::validation::within(scope, work))
++                }))
++            }))
++        });
++        let result = first();
++        let Ok(child) = child else { return (result, None) };
++        let unchanged = matches!(&result, Ok(None)) && !stopped();
++        if !unchanged {
++            cancel.0.stop();
++        }
++        let answer = child.join();
++        let next = match answer {
++            Ok(Ok(ok)) if unchanged && !stopped() => {
++                let _span = solidcraft_profile::span("import", "step.cusp_used");
++                Some(Ok(ok))
++            }
++            _ => None,
++        };
++        (result, next)
++    })
++}
++
++#[cfg(target_arch = "wasm32")]
++fn pair_heals(
++    part: &Part, own: Option<&crate::CheckFailure>, _early: bool,
++) -> (TolerancePass, Option<CuspPass>) {
++    (crate::tolerance_heal::heal_given_check(&part.body, own), None)
++}
++
++// An early attempt must not substitute a partially successful heal after a later stage
++// failed. The ordinary run decides what to keep and reports any error in its usual place.
++fn heal_part(part: &Part, item: u64, own: Option<&crate::CheckFailure>, early: bool) -> Healed {
+     let mut current_body = part.body.clone();
+     let mut current_origin = part.face_origin.clone();
+     let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
+@@ -413,7 +515,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
+     let mut latest_check: Option<crate::CheckFailure> = own.cloned();
+     let mut any_kept = false;
+ 
+-    match crate::tolerance_heal::heal_given_check(&current_body, own) {
++    let (tolerance, cusp) = pair_heals(part, own, early);
++    match tolerance {
+         Ok(Some((body, heal))) => {
+             let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                 return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+@@ -433,7 +536,10 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
+     }
+ 
+     if !any_kept || latest_check.is_some() {
+-        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
++        let cusp = cusp.filter(|_| !any_kept).unwrap_or_else(|| {
++            crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref())
++        });
++        match cusp {
+             Ok(Some((body, cusp))) => {
+                 let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                     return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+@@ -455,7 +561,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
+             Ok(None) => {}
+             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+             Err(e) => {
+-                if !any_kept {
++                if early || !any_kept {
+                     return Healed::CouldNotRun(e);
+                 }
+                 if matches!(e, KernelError::Internal(_)) {
+@@ -490,13 +596,13 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
+             Ok(crate::tolerance_heal::SeamHealOutcome::Unchanged) => {}
+             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+             Err(e @ KernelError::Internal(_)) => {
+-                if !any_kept {
++                if early || !any_kept {
+                     return Healed::CouldNotRun(e);
+                 }
+                 log::warn!(target: "step", "the periodic-seam heal of item #{item} failed after earlier heal: {e}");
+             }
+             Err(e) => {
+-                if !any_kept {
++                if early || !any_kept {
+                     return Healed::CouldNotRun(e);
+                 }
+                 log::debug!(target: "step", "the periodic-seam heal of item #{item} could not run after earlier heal: {e}");
+@@ -623,32 +729,50 @@ fn renumbered() -> Failure {
+     Failure { read: false, msg: "not supported yet: SMLib renumbered the solid's faces".into() }
+ }
+ 
++/// The numbering probe and the body use the same canonical export. If the probe fails,
++/// the reader still tries to build the body once, checking its faces individually as before.
++/// The flag says whether the first export succeeded and can supply the numbering.
++pub(super) fn export_for_step<T, E: std::fmt::Display>(mut export: impl FnMut() -> Result<T, E>) -> Result<(T, bool), E> {
++    match export() {
++        Ok(value) => Ok((value, true)),
++        Err(e) => {
++            log::debug!(target: "smlib", "no order for an operand: {e}");
++            export().map(|value| (value, false))
++        }
++    }
++}
++
+ /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
+ fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
+     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
+-    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
+-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
++    let span = solidcraft_profile::span("kernel", "smlib_record_ordered");
++    let brep = crate::native::smlib_record_with(record, enclosing_first).map_err(failed)?;
++    let ((canonical, body_order, prepared, exported), first) =
++        export_for_step(|| brep.to_native_prepared()).map_err(|e| failed(KernelError::Failed(e.to_string())))?;
++    let numbering = if first { crate::native::numbering_from_export(record, &canonical, &body_order) } else { None };
++    drop(span);
+     let body = Body::from_smlib_record(canonical).map_err(failed)?;
+     if let Some(prepared) = prepared {
+         // Kept as the body's SMLib form, as its first use would make it.
+         body.smlib.keep(prepared, body.smlib.releases());
+     }
+-    // SMLib's face i is the record's `smlib_order` face and the body's `body_order` face (an
++    // SMLib's face i is the record's `record_faces` face and the body's `body_order` face (an
+     // empty order is the same one).
+     // SMLib's export may number the edges and vertices otherwise than the record (a surface model
+     // whose open shell uses faces against their surfaces beside closed shells: SMLib walks those
+     // faces as their surfaces face). An import still lists SMLib's faces in the record's order;
+     // that is taken where each face is checked to be the record's face it would be.
+-    let smlib_order = match smlib_order {
+-        Some(order) => order,
+-        None if faces_in_record_order(record, body.record(), &body_order.faces) => Default::default(),
++    let record_faces: &[usize] = match numbering {
++        Some(crate::native::Numbering::Canonical) => &body_order.faces,
++        Some(crate::native::Numbering::Smlib) => &[],
++        None if faces_in_record_order(record, body.record(), &body_order.faces) => &[],
+         None => return Err(renumbered()),
+     };
+     let at = |order: &[usize], i: usize| if order.is_empty() { Some(i) } else { order.get(i).copied() };
+     let faces = brep.counts().map_err(|e| failed(KernelError::Failed(format!("SMLib: {e}"))))?[0];
+     let mut of_record = vec![usize::MAX; body.face_count()];
+     for i in 0..faces {
+-        match (at(&body_order.faces, i).and_then(|b| of_record.get_mut(b)), at(&smlib_order.faces, i).filter(|r| *r < record.faces.len())) {
++        match (at(&body_order.faces, i).and_then(|b| of_record.get_mut(b)), at(record_faces, i).filter(|r| *r < record.faces.len())) {
+             (Some(slot), Some(r)) => *slot = r,
+             _ => return Err(renumbered()),
+         }
+@@ -877,16 +1001,317 @@ struct QueuedJob {
+     order: usize,
+     item: u64,
+     job: Job,
++    check_before_publish: bool,
+     reply: std::sync::mpsc::Sender<Prepared>,
+ }
+ 
++/// A source operation can outlive the scoped conversion workers. Until conversion ends the
++/// worker that handed it off yields its lane to it. The ordinary heal takes over the join.
++#[cfg(not(target_arch = "wasm32"))]
++struct EarlyHeal {
++    source: Arc<Part>,
++    placement: M4,
++    placed: Body,
++    failed: crate::CheckFailure,
++    own: crate::CheckFailure,
++    stop: solidcraft_smlib::stop::Stop,
++    thread: Option<std::thread::JoinHandle<Option<Healed>>>,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Drop for EarlyHeal {
++    fn drop(&mut self) {
++        if let Some(thread) = self.thread.take() {
++            self.stop.stop();
++            let _ = thread.join();
++        }
++    }
++}
++
++/// One import only. The map identifies an attempt, never the result's applicability.
++#[cfg(not(target_arch = "wasm32"))]
++pub(super) struct EarlyHeals {
++    pending: Mutex<std::collections::HashMap<u64, EarlyHeal>>,
++    limit: usize,
++    parent: Option<solidcraft_smlib::stop::Stop>,
++    held: Option<bool>,
++    #[cfg(test)]
++    pub(super) used: std::sync::atomic::AtomicUsize,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn stopped() -> bool {
++    crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl EarlyHeals {
++    const POLL: std::time::Duration = std::time::Duration::from_millis(10);
++
++    fn new(workers: usize) -> Self {
++        Self {
++            pending: Mutex::default(),
++            limit: (workers / 2).clamp(1, 8),
++            parent: solidcraft_smlib::stop::current(),
++            held: crate::tolerance_heal::held_current(),
++            #[cfg(test)]
++            used: std::sync::atomic::AtomicUsize::new(0),
++        }
++    }
++
++    pub(super) fn running(&self) -> usize {
++        self.pending.lock().map_or(0, |tasks| tasks.values().filter(|t| t.thread.as_ref().is_some_and(|h| !h.is_finished())).count())
++    }
++
++    fn start(&self, item: u64, placement: M4, placed: &Body, source: &Arc<Part>, failed: crate::CheckFailure) {
++        if stopped() || self.pending.lock().is_ok_and(|tasks| tasks.contains_key(&item)) {
++            return;
++        }
++        // A failed non-identity placement says nothing about the source. Use the source
++        // record's own complete check, just as checks::heal_item does.
++        let own = if placement == IDENTITY {
++            failed.clone()
++        } else {
++            let _span = solidcraft_profile::span("import", "step.own_check_ahead");
++            let Ok(crate::validation::Checked::Failed(own)) =
++                crate::guard("STEP early source check", || crate::validation::failing_check(&source.body))
++            else {
++                return;
++            };
++            own
++        };
++        if stopped() {
++            return;
++        }
++        let Ok(mut tasks) = self.pending.lock() else { return };
++        if tasks.contains_key(&item)
++            || tasks.len() >= super::MAX_WINDOW
++            || tasks.values().filter(|t| t.thread.as_ref().is_some_and(|h| !h.is_finished())).count() >= self.limit
++        {
++            return;
++        }
++        let stop = solidcraft_smlib::stop::Stop::new();
++        let (parent, token, held) = (self.parent.clone(), stop.clone(), self.held);
++        let (part, failure) = (source.clone(), own.clone());
++        let scope = crate::validation::current();
++        let watch = crate::watch::current();
++        let trace = solidcraft_smlib::trace::current();
++        let run = move || {
++            let work = || {
++                if stopped() {
++                    return None;
++                }
++                let _span = solidcraft_profile::span("import", "step.heal_ahead").arg("item", format_args!("#{item}"));
++                let healed = crate::guard("STEP early heal", || Ok(heal_part(&part, item, Some(&failure), true))).ok()?;
++                if !crate::validation::settled(&part.body) || !matches!(healed, Healed::Kept(..) | Healed::NotKept) {
++                    return None;
++                }
++                Some(healed)
++            };
++            crate::tolerance_heal::within_held(held, || {
++                crate::watch::scoped(watch, || {
++                    solidcraft_smlib::trace::scoped(trace, || {
++                        solidcraft_smlib::stop::scoped(parent, || token.within(|| crate::validation::within(scope, work)))
++                    })
++                })
++            })
++        };
++        let Ok(thread) = crate::par::kernel_thread("step-early-heal").spawn(run) else { return };
++        tasks.insert(item, EarlyHeal { source: source.clone(), placement, placed: placed.clone(), failed, own, stop, thread: Some(thread) });
++        drop(tasks);
++        // A normal queue shutdown stops this worker's token, not this import's heal.
++        // The import's own stop token remains linked to the helper for its whole lifetime.
++        while !stopped()
++            && self.pending.lock().is_ok_and(|tasks| tasks.get(&item).and_then(|t| t.thread.as_ref()).is_some_and(|thread| !thread.is_finished()))
++        {
++            std::thread::sleep(Self::POLL);
++        }
++    }
++
++    pub(super) fn take(
++        &self,
++        item: u64,
++        jobs: &[super::checks::Job],
++        outcomes: &[super::checks::Outcome],
++        of: &[usize],
++        own: &crate::CheckFailure,
++    ) -> Option<Healed> {
++        let mut attempt = self.pending.lock().ok()?.remove(&item)?;
++        let first = jobs.get(*of.first()?)?;
++        if stopped() || first.item != item || !Arc::ptr_eq(&first.source, &attempt.source) || *own != attempt.own {
++            return None;
++        }
++        let same = of.iter().any(|&k| {
++            let Some(job) = jobs.get(k) else { return false };
++            job.item == item
++                && Arc::ptr_eq(&job.source, &attempt.source)
++                && same_placement(&job.m, &attempt.placement)
++                && Arc::ptr_eq(&job.body.known, &attempt.placed.known)
++                && matches!(outcomes.get(k), Some(super::checks::Outcome::NeedsRepair(f)) if *f == attempt.failed)
++        });
++        if !same {
++            return None;
++        }
++        let joined = {
++            let _span = solidcraft_profile::span("import", "step.heal_ahead_wait");
++            while !attempt.thread.as_ref()?.is_finished() {
++                if stopped() {
++                    return None;
++                }
++                std::thread::sleep(Self::POLL);
++            }
++            attempt.thread.take()?.join().ok()??
++        };
++        if stopped() || attempt.stop.is_stopped() {
++            return None;
++        }
++        let _span = solidcraft_profile::span("import", "step.heal_ahead_used");
++        #[cfg(test)]
++        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        Some(joined)
++    }
++
++    #[cfg(test)]
++    pub(super) fn pending_len(&self) -> usize {
++        self.pending.lock().unwrap().len()
++    }
++
++    pub(super) fn discard_remaining(&self) {
++        let mut tasks = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let unused = std::mem::take(&mut *tasks);
++        drop(tasks);
++        for task in unused.values() {
++            task.stop.stop();
++        }
++        drop(unused);
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Drop for EarlyHeals {
++    fn drop(&mut self) {
++        self.discard_remaining();
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++struct EarlySource {
++    earlier: Arc<EarlyHeals>,
++    item: u64,
++    placement: M4,
++    part: Arc<Part>,
++    before_publish: bool,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn same_placement(a: &M4, b: &M4) -> bool {
++    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
++}
++
++/// Only suppress a second speculative offer for the very same first placement. Weak
++/// references must not extend the lifetime of a part or of its cached check.
++#[cfg(not(target_arch = "wasm32"))]
++struct Offered {
++    part: std::sync::Weak<Part>,
++    known: std::sync::Weak<Mutex<crate::validation::Known>>,
++    placement: M4,
++}
++
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++struct EarlyCheck {
++    body: Body,
++    #[cfg(not(target_arch = "wasm32"))]
++    source: Option<EarlySource>,
++}
++
+ #[derive(Default)]
+ struct SharedQueue {
+     queued: Vec<QueuedJob>,
++    // Handles share the prepared record, form and complete check with the eventual reader.
++    checks: Vec<(u64, EarlyCheck)>,
++    #[cfg(not(target_arch = "wasm32"))]
++    offered: std::collections::HashMap<u64, Offered>,
++    #[cfg(not(target_arch = "wasm32"))]
++    early: Option<Arc<EarlyHeals>>,
+     closed: bool,
+ }
+ 
+ impl SharedQueue {
++    fn offer_check(&mut self, weight: u64, job: &super::checks::Job) {
++        #[cfg(not(target_arch = "wasm32"))]
++        if let Some(mark) = self.offered.remove(&job.item)
++            && mark.part.ptr_eq(&Arc::downgrade(&job.source))
++            && mark.known.ptr_eq(&Arc::downgrade(&job.body.known))
++            && same_placement(&mark.placement, &job.m)
++        {
++            return;
++        }
++        self.offer(weight, &job.body, job.item, &job.m, &job.source, false);
++    }
++
++    // A long earlier item may delay ordered publication for minutes. Offer the completed
++    // first placement to the existing idle workers before waking the reader. This function
++    // only retains handles under the queue lock. SMLib refusal and validation run outside.
++    #[cfg(not(target_arch = "wasm32"))]
++    #[inline(never)]
++    fn offer_prepared(&mut self, queued: &QueuedJob, made: &Made) -> bool {
++        if self.closed
++            || self.early.is_none()
++            || !queued.check_before_publish
++            || self.offered.len() >= 2 * super::MAX_WINDOW
++            || self.offered.contains_key(&queued.item)
++            || !matches!(&queued.job.source, Source::Item { item, .. } if *item == queued.item)
++            || made.read.is_none()
++            || made.part.refused.is_some()
++            || made.body.is_mesh()
++        {
++            return false;
++        }
++        let m = &queued.job.placement;
++        if !self.offer(queued.weight, &made.body, queued.item, m, &made.part, true) {
++            return false;
++        }
++        self.offered.insert(queued.item, Offered { part: Arc::downgrade(&made.part), known: Arc::downgrade(&made.body.known), placement: *m });
++        true
++    }
++
++    // Keep at most one window of handles and favour expensive checks. Dropped candidates
++    // take the normal path once the conversion is complete, as do checks that never started.
++    fn offer(&mut self, weight: u64, body: &Body, item: u64, placement: &M4, part: &Arc<Part>, before_publish: bool) -> bool {
++        #[cfg(target_arch = "wasm32")]
++        let _ = (item, placement, part, before_publish);
++        let make = || EarlyCheck {
++            body: body.clone(),
++            #[cfg(not(target_arch = "wasm32"))]
++            source: self.early.as_ref().map(|early| EarlySource {
++                earlier: early.clone(),
++                item,
++                placement: *placement,
++                part: part.clone(),
++                before_publish,
++            }),
++        };
++        if self.checks.len() < super::MAX_WINDOW {
++            self.checks.push((weight, make()));
++        } else if let Some(lightest) = self.checks.iter_mut().min_by_key(|entry| entry.0)
++            && weight > lightest.0
++        {
++            *lightest = (weight, make());
++        } else {
++            return false;
++        }
++        true
++    }
++
++    #[cfg(not(target_arch = "wasm32"))]
++    fn idle_check(&mut self) -> Option<EarlyCheck> {
++        if self.closed || !self.queued.is_empty() {
++            return None;
++        }
++        let best = self.checks.iter().enumerate().max_by_key(|(_, entry)| entry.0)?.0;
++        Some(self.checks.swap_remove(best).1)
++    }
++
+     #[cfg(not(target_arch = "wasm32"))]
+     fn pop_heaviest(&mut self) -> Option<QueuedJob> {
+         let best = self
+@@ -913,7 +1338,10 @@ pub(super) struct Queue {
+     shared: Arc<(Mutex<SharedQueue>, Condvar)>,
+     pending: std::collections::HashMap<u64, std::sync::mpsc::Receiver<Prepared>>,
+     submitted: std::collections::HashSet<u64>,
+-    weights: std::collections::HashMap<u64, u64>,
++    /// Conversion weight and first occurrence in the remaining plan, before weight sorting.
++    weights: std::collections::HashMap<u64, (u64, usize)>,
++    /// First published check job not offered to idle workers, or none for a shared read.
++    next_check: Option<usize>,
+     seeded: bool,
+     workers: usize,
+     next: usize,
+@@ -933,6 +1361,7 @@ impl Queue {
+             pending: Default::default(),
+             submitted: Default::default(),
+             weights: Default::default(),
++            next_check: None,
+             seeded: false,
+             workers,
+             next: first,
+@@ -951,17 +1380,52 @@ impl Queue {
+         self.pending.len()
+     }
+ 
++    #[cfg(all(test, not(target_arch = "wasm32")))]
++    pub(super) fn run_idle_check_for_test(&self) -> bool {
++        let Some(body) = self.shared.0.lock().ok().and_then(|mut queue| queue.idle_check()) else { return false };
++        precheck(&body);
++        true
++    }
++
++    /// Finish one queued conversion with the reader deliberately paused before publication.
++    #[cfg(all(test, not(target_arch = "wasm32")))]
++    pub(super) fn complete_for_test(&self, ex: &Exchange) -> bool {
++        let Some(queued) = self.shared.0.lock().ok().and_then(|mut q| q.pop_heaviest()) else { return false };
++        let made = guarded_prepare(ex, &queued.job);
++        offer_completed(&self.shared, &queued, &made);
++        queued.reply.send(made).is_ok()
++    }
++
++    /// Full native reads only. Leave custom rigor and retry scopes untouched.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub fn check_ahead(&mut self, heal: bool) -> Option<Arc<EarlyHeals>> {
++        if self.workers <= 1 || crate::rigor::rigor() != crate::rigor::Rigor::Certified || crate::rigor::retry_follows() {
++            return None;
++        }
++        self.next_check = Some(0);
++        let mut queue = self.shared.0.lock().ok()?;
++        queue.early = heal.then(|| Arc::new(EarlyHeals::new(self.workers)));
++        queue.early.clone()
++    }
++
+     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
+         let Some(p) = reader.plan.get(plan_idx) else { return };
+         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
+             return;
+         }
+-        let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
++        let entry = self.weights.get(&p.item);
++        let weight = entry.map_or_else(|| item_weight(&reader.ex, p.item), |&(weight, _)| weight);
+         let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
++        let check_before_publish = self.next_check.is_some()
++            && reader.check_parts
++            && entry.is_some_and(|&(_, first)| first == plan_idx)
++            && reader.batches.get(p.batch).is_some()
++            && placement.iter().flatten().all(|x| x.is_finite())
++            && !reader.modelling_checked.contains(&(p.item, super::check_class(&placement)));
+         let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
+         let (send, receive) = std::sync::mpsc::channel();
+         self.pending.insert(p.item, receive);
+-        batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });
++        batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, check_before_publish, reply: send });
+     }
+ 
+     pub fn fill(&mut self, reader: &super::Reader) {
+@@ -1006,7 +1470,7 @@ impl Queue {
+                     Some(None) => return,
+                     None => item_weight(ex, item),
+                 };
+-                self.weights.insert(item, weight);
++                self.weights.insert(item, (weight, idx));
+                 heavy.push((idx, item, weight));
+             }
+             self.seeded = true;
+@@ -1031,12 +1495,19 @@ impl Queue {
+             self.next += 1;
+             self.enqueue_plan_index(reader, plan_idx, &mut batch);
+         }
+-        if !batch.is_empty() {
++        let checks = self.next_check.and_then(|start| reader.check_jobs.get(start..)).unwrap_or_default();
++        if !batch.is_empty() || !checks.is_empty() {
+             let (lock, cvar) = &*self.shared;
+             if let Ok(mut shared) = lock.lock()
+                 && !shared.closed
+             {
+                 shared.queued.extend(batch);
++                for job in checks {
++                    shared.offer_check(self.weights.get(&job.item).map_or(0, |&(weight, _)| weight), job);
++                }
++                if self.next_check.is_some() {
++                    self.next_check = Some(reader.check_jobs.len());
++                }
+                 cvar.notify_all();
+             }
+         }
+@@ -1066,6 +1537,134 @@ fn guarded_prepare(ex: &Exchange, job: &Job) -> Prepared {
+         .unwrap_or_else(|_| Err(Failure { read: false, msg: "STEP body worker panicked".into() }))
+ }
+ 
++// A long failed instance check can be followed by another equally long check of
++// the source. Only a settled source result is reusable. Never infer it from the instance.
++#[cfg(not(target_arch = "wasm32"))]
++fn source_check_eligible(prepared: bool, distinct: bool, faces: usize, workers: usize, counted: bool) -> bool {
++    prepared && distinct && (192..=1024).contains(&faces) && workers >= 12 && !counted
++}
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++#[test]
++fn step_early_source_check_avoids_identity_small_and_budgeted_work() {
++    assert!(source_check_eligible(true, true, 192, 12, false));
++    assert!(!source_check_eligible(false, true, 192, 12, false));
++    assert!(!source_check_eligible(true, false, 192, 12, false));
++    assert!(!source_check_eligible(true, true, 191, 12, false));
++    assert!(!source_check_eligible(true, true, 1025, 12, false));
++    assert!(!source_check_eligible(true, true, 192, 11, false));
++    assert!(!source_check_eligible(true, true, 192, 12, true));
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn check_placement(candidate: &EarlyCheck) -> crate::Result<crate::validation::Checked> {
++    use solidcraft_smlib::stop;
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use std::sync::mpsc;
++    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
++    let check = || crate::guard("STEP early check", || crate::validation::failing_check(&candidate.body));
++    let Some(source) = &candidate.source else { return check() };
++    if !source_check_eligible(
++        source.before_publish,
++        source.placement != IDENTITY && !Arc::ptr_eq(&candidate.body.known, &source.part.body.known),
++        source.part.face_origin.len(),
++        source.earlier.limit * 2, // At most half the available workers are allowed to heal.
++        stop::token().is_some_and(|t| t.polls().is_some()),
++    ) || stopped() || source.part.body.known.lock().is_ok_and(|known| known.check.is_some()) {
++        return check();
++    }
++    let scope = crate::validation::current();
++    let watch = crate::watch::current();
++    let trace = solidcraft_smlib::trace::current();
++    let parent = stop::current();
++    let held = crate::tolerance_heal::held_current();
++    std::thread::scope(|group| {
++        struct Cancel(stop::Stop);
++        impl Drop for Cancel {
++            fn drop(&mut self) { self.0.stop(); }
++        }
++        let cancel = Cancel(stop::Stop::new());
++        let token = cancel.0.clone();
++        let (signal, ready) = mpsc::channel::<()>();
++        let child = crate::par::kernel_thread("step-long-source").spawn_scoped(group, move || {
++            // Short checks wake the timer without touching any geometry. Limit extra kernel
++            // work across concurrent readers. If this attempt does not complete, start()
++            // still uses failing_check on the source by the original path.
++            if !matches!(ready.recv_timeout(std::time::Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout))
++                || ACTIVE.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err()
++            {
++                return;
++            }
++            struct Slot;
++            impl Drop for Slot {
++                fn drop(&mut self) { ACTIVE.fetch_sub(1, Relaxed); }
++            }
++            let _slot = Slot;
++            let work = || {
++                if stopped() || source.part.body.known.lock().is_ok_and(|known| known.check.is_some()) {
++                    return;
++                }
++                let _span = solidcraft_profile::span("import", "step.long_source_check");
++                let _ = crate::guard("STEP parallel source check", || crate::validation::failing_check(&source.part.body));
++            };
++            crate::tolerance_heal::within_held(held, || crate::watch::scoped(watch, || {
++                solidcraft_smlib::trace::scoped(trace, || stop::scoped(parent, || {
++                    token.within(|| crate::validation::within(scope, work))
++                }))
++            }));
++        });
++        let result = check();
++        drop(signal);
++        if let Ok(child) = child {
++            if !matches!(&result, Ok(crate::validation::Checked::Failed(_))) || stopped() {
++                cancel.0.stop();
++            }
++            let _ = child.join();
++        }
++        result
++    })
++}
++
++/// Warm exactly the placed body's complete check. Only a completed SMLib report is kept
++/// in Body::known, shared with checks::Job. A panic, stop or kernel error leaves the check
++/// to the ordinary run, which still owns all progress, job counts, healing and warnings.
++#[cfg(not(target_arch = "wasm32"))]
++fn precheck(candidate: &EarlyCheck) {
++    if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
++        return;
++    }
++    let result = solidcraft_profile::scope("import", "step.check_ahead", || {
++        let _ready = candidate
++            .source
++            .as_ref()
++            .filter(|s| s.before_publish)
++            .map(|source| solidcraft_profile::span("import", "step.check_prepared").arg("item", format_args!("#{}", source.item)));
++        // failing_check rejects a mesh or a refused SMLib form before checking. The reader
++        // still owns that refusal and all warning order, class counts and final placement tests.
++        check_placement(candidate)
++    });
++    if let Ok(crate::validation::Checked::Failed(failure)) = result
++        && let Some(source) = &candidate.source
++    {
++        source.earlier.start(source.item, source.placement, &candidate.body, &source.part, failure);
++    }
++}
++
++/// Register before sending the reply so the reader cannot race this offer. No kernel work,
++/// polling or waiting for a check takes place while holding the queue lock.
++#[cfg(not(target_arch = "wasm32"))]
++fn offer_completed(shared: &(Mutex<SharedQueue>, Condvar), queued: &QueuedJob, made: &Prepared) {
++    if queued.check_before_publish
++        && let Ok(body) = made
++        && !stopped()
++        && let Ok(mut pending) = shared.0.lock()
++        && pending.offer_prepared(queued, body)
++        && pending.queued.is_empty()
++    {
++        shared.1.notify_all();
++    }
++}
++
+ /// A pool scoped to one complete desktop read. File order is imposed by the receiving reader.
+ /// Closing the queue ends every worker. Cancelled reads discard queued jobs without running them.
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -1078,8 +1677,8 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
+     let watch = crate::watch::current();
+     #[cfg(test)]
+     let dispatched = Arc::new(Mutex::new(Vec::new()));
+-    let run_jobs = || {
+-        loop {
++    let run_jobs = |can_check: bool| {
++        'worker: loop {
+             // Release the lock before preparing the body, so every worker can take a job.
+             let next = {
+                 let (lock, cvar) = &*shared;
+@@ -1091,6 +1690,11 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
+                     if guard.closed {
+                         break None;
+                     }
++                    if can_check && let Some(body) = guard.idle_check() {
++                        drop(guard);
++                        precheck(&body);
++                        continue 'worker;
++                    }
+                     match cvar.wait(guard) {
+                         Ok(next_guard) => guard = next_guard,
+                         Err(_) => break None,
+@@ -1107,13 +1711,16 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
+             } else {
+                 guarded_prepare(ex, &queued.job)
+             };
++            offer_completed(&shared, &queued, &made);
+             let _ = queued.reply.send(made);
+         }
+     };
+-    let work = || {
++    let work = |can_check| {
+         crate::watch::scoped(watch.clone(), || {
+             solidcraft_smlib::trace::scoped(traced.clone(), || {
+-                solidcraft_smlib::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
++                solidcraft_smlib::stop::scoped(parent.clone(), || {
++                    stop.within(|| crate::validation::within(validation.clone(), || run_jobs(can_check)))
++                })
+             })
+         })
+     };
+@@ -1127,12 +1734,21 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
+                 if let Ok(mut guard) = self.shared.0.lock() {
+                     guard.closed = true;
+                     guard.queued.clear();
++                    guard.checks.clear();
+                     self.shared.1.notify_all();
+                 }
+                 self.stop.stop();
+             }
+         }
+-        let started = (0..count.min(workers())).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
++        // Always reserve at least one conversion worker, even when some spawns fail.
++        let lanes = count.min(workers());
++        let mut started = 0;
++        for _ in 0..lanes {
++            let can_check = started >= (lanes / 4).max(1);
++            if crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, move || work(can_check)).is_ok() {
++                started += 1;
++            }
++        }
+         if started == 0 {
+             read(None);
+         } else {
+@@ -1142,6 +1758,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
+                 pending: Default::default(),
+                 submitted: Default::default(),
+                 weights: Default::default(),
++                next_check: None,
+                 seeded: false,
+                 workers: started,
+                 next: first,
+diff --git a/crates/kernel-solidcore/src/step_in/tests.rs b/crates/kernel-solidcore/src/step_in/tests.rs
+index 51ec2faee40747cbc7db6ff44bc1ce052b599e3f..7c4331f0ed4d52a8a8a13a6aeead13e4411cb47f 100644
+--- a/crates/kernel-solidcore/src/step_in/tests.rs
++++ b/crates/kernel-solidcore/src/step_in/tests.rs
+@@ -2498,6 +2498,8 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
+     }
+     let heals = checks::Heals {
+         as_read: false,
++        #[cfg(not(target_arch = "wasm32"))]
++        early: None,
+         instances: placements.iter().map(|m| (7, *m)).collect(),
+         paints: checks::Paints::default(),
+         uses: [(7, placements.len())].into_iter().collect(),
+@@ -3423,6 +3425,145 @@ fn finishing_a_partly_read_assembly_reuses_its_placed_parts() {
+     assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &finished);
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_can_start_a_source_heal_before_publication() {
++    let text = with_scaled_instance(&lifted_bezier_block(2e-3), (10.0, 10.0, 10.0));
++    let mut reading = StepReading::with_workers(&text, 4).unwrap();
++    let rd = &mut reading.rd;
++    let mut queue = parallel::Queue::test_queue(4, 0);
++    let early = queue.check_ahead(true).unwrap();
++    queue.fill(rd);
++    assert_eq!(queue.pending_len(), 1, "the file places one part twice");
++    assert!(queue.complete_for_test(&rd.ex));
++    assert!(queue.run_idle_check_for_test());
++    assert_eq!(early.pending_len(), 1, "the failed source is already being handled");
++    assert!(rd.bodies.is_empty() && rd.check_jobs.is_empty(), "the reader has not published any part");
++    assert!(rd.convert_window(false, Some(&mut queue)));
++    assert_eq!(rd.check_jobs.len(), 2);
++    assert!(crate::validation::known_check(&rd.check_jobs[0].body).is_some());
++    queue.fill(rd);
++    assert!(queue.run_idle_check_for_test(), "the other placement class still gets its own check");
++    assert!(!queue.run_idle_check_for_test(), "publication did not submit the first check twice");
++    assert_eq!(early.pending_len(), 1, "both placement classes have the same source");
++    let jobs = std::mem::take(&mut rd.check_jobs);
++    let heals = checks::Heals {
++        early: Some(early.clone()),
++        instances: std::mem::take(&mut rd.instances),
++        uses: std::mem::take(&mut rd.uses),
++        ..Default::default()
++    };
++    let checks = ImportChecks::start(jobs, heals, 4, None);
++    let found = checks.wait().expect("the prepared read ended");
++    let serial = step_import_with_workers(&text, 1).unwrap();
++    let warnings: Vec<_> = serial.report.issues.iter().filter(|issue| issue.kind == IssueKind::NeedsRepair).map(|issue| &issue.detail).collect();
++    assert_eq!(found.iter().filter(|issue| issue.kind == IssueKind::NeedsRepair).map(|issue| &issue.detail).collect::<Vec<_>>(), warnings);
++    assert_eq!(early.pending_len(), 0);
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_ignores_ineligible_prepared_placements() {
++    let text = lifted_bezier_block(2e-3);
++    for case in 0..4 {
++        let mut reading = StepReading::with_workers(&text, 4).unwrap();
++        let rd = &mut reading.rd;
++        let mut queue = parallel::Queue::test_queue(4, 0);
++        match case {
++            0 => {}                                           // A shared read does not opt in.
++            1 => assert!(queue.check_ahead(false).is_none()), // No source heals.
++            2 => {
++                rd.check_parts = false;
++                assert!(queue.check_ahead(true).is_some());
++            }
++            _ => {
++                let first = &rd.plan[0];
++                rd.modelling_checked.insert((first.item, check_class(&rd.batches[first.batch].m)));
++                assert!(queue.check_ahead(true).is_some());
++            }
++        }
++        queue.fill(rd);
++        assert!(queue.complete_for_test(&rd.ex));
++        assert!(!queue.run_idle_check_for_test(), "case {case}");
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_stopped_before_publication_keeps_the_normal_check() {
++    let text = lifted_bezier_block(2e-3);
++    let mut reading = StepReading::with_workers(&text, 4).unwrap();
++    let rd = &mut reading.rd;
++    let mut queue = parallel::Queue::test_queue(4, 0);
++    let early = queue.check_ahead(true).unwrap();
++    queue.fill(rd);
++    assert!(queue.complete_for_test(&rd.ex));
++    let stop = solidcraft_smlib::stop::Stop::new();
++    stop.stop();
++    assert!(stop.within(|| queue.run_idle_check_for_test()));
++    assert_eq!(early.pending_len(), 0);
++    assert!(rd.convert_window(false, Some(&mut queue)));
++    assert!(crate::validation::known_check(&rd.check_jobs[0].body).is_none());
++    assert!(matches!(checks::check(&rd.check_jobs[0]), checks::Outcome::NeedsRepair(_)));
++    assert_eq!(reading.finish().unwrap().warnings, step_import_with_workers(&text, 1).unwrap().warnings);
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_preserves_the_placed_failure_and_later_counts() {
++    let text = lifted_bezier_block(2e-3);
++    let mut reading = StepReading::with_workers(&text, 3).unwrap();
++    assert!(reading.step());
++    let rd = &mut reading.rd;
++    assert_eq!(rd.check_jobs.len(), 1);
++    let body = rd.check_jobs[0].body.clone();
++    assert!(crate::validation::known_check(&body).is_none());
++    let offered = || {
++        let mut queue = parallel::Queue::test_queue(3, rd.plan.len());
++        queue.fill(rd);
++        assert!(!queue.run_idle_check_for_test(), "an unconfigured queue cannot check ahead");
++        assert!(queue.check_ahead(false).is_none());
++        queue.fill(rd);
++        queue.fill(rd);
++        queue
++    };
++    let stop = solidcraft_smlib::stop::Stop::new();
++    stop.stop();
++    let queue = offered();
++    assert!(stop.within(|| queue.run_idle_check_for_test()));
++    assert!(crate::validation::known_check(&body).is_none(), "a stopped check leaves nothing known");
++    let queue = offered();
++    assert!(queue.run_idle_check_for_test());
++    assert!(!queue.run_idle_check_for_test(), "each check job is offered once");
++    assert!(!crate::validation::known_check(&body).unwrap().is_valid(), "the complete failure is shared with the job");
++    rd.check_jobs[0].times = 3;
++    let jobs = std::mem::take(&mut rd.check_jobs);
++    let checks = ImportChecks::start(jobs, checks::Heals { as_read: true, ..Default::default() }, 2, None);
++    let found = checks.wait().unwrap();
++    assert_eq!(found.len(), 1);
++    assert_eq!(found[0].times, 3);
++    assert!(found[0].detail.ends_with(" (×3)"));
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_is_bounded_and_yields_to_conversion() {
++    let text = boxes_step(1, "check reserve");
++    let mut reading = StepReading::with_workers(&text, 3).unwrap();
++    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
++    let rd = &mut reading.rd;
++    rd.check_jobs = (0..MAX_WINDOW + 3).map(|i| check_job(&body, &i.to_string(), 1)).collect();
++    let mut queue = parallel::Queue::test_queue(3, 0);
++    assert!(queue.check_ahead(false).is_none());
++    queue.fill(rd);
++    assert_eq!(queue.pending_len(), 1);
++    assert!(!queue.run_idle_check_for_test(), "conversion has priority");
++    let mut queue = parallel::Queue::test_queue(3, rd.plan.len());
++    assert!(queue.check_ahead(false).is_none());
++    queue.fill(rd);
++    assert_eq!((0..MAX_WINDOW + 3).filter(|_| queue.run_idle_check_for_test()).count(), MAX_WINDOW);
++}
++
+ #[cfg(not(target_arch = "wasm32"))]
+ #[test]
+ fn ready_step_parts_and_work_ahead_fit_in_two_windows() {
+@@ -3755,6 +3896,7 @@ fn later_instances_show_the_first_instances_mesh_placed() {
+     let (first, second) = (&imp.bodies[0].body, &imp.bodies[1].body);
+     // The first instance shows the shared mesh as well (meshing its own would mesh the part twice).
+     let (Some(a), Some(b)) = (first.display_of.as_deref(), second.display_of.as_deref()) else { panic!("both instances share a display") };
++    assert!(std::sync::Arc::ptr_eq(first.face_sources.as_ref().unwrap(), second.face_sources.as_ref().unwrap()));
+     assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
+     let a = first.mesh(&crate::MeshTolerance { chord: 0.01, angle: Some(crate::DISPLAY_ANGLE) }).unwrap();
+     let b = second.mesh(&crate::MeshTolerance { chord: 0.01, angle: Some(crate::DISPLAY_ANGLE) }).unwrap();
+@@ -6739,6 +6881,61 @@ fn a_face_no_shell_lists_is_a_one_face_sheet() {
+     assert_eq!(imp.bodies[0].body.face_count(), 1, "{:?}", imp.warnings);
+ }
+ 
++/// A successful conversion exports the SMLib body once. Check both the canonical record
++/// and the source face labels against the original, separate numbering probe.
++#[test]
++fn step_body_uses_one_export_for_numbering_and_geometry() {
++    use solidcraft_smlib::trace::{Event, Run};
++
++    let block = box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap();
++    let mut record = block.record().clone();
++    let origins: Vec<_> = (0..record.faces.len()).map(|i| 700 + i as u64).collect();
++    for permute in [false, true] {
++        if permute {
++            record.faces.swap(0, 1);
++            for shell in &mut record.shells {
++                if let solidcore_record::brep::Shell::Faces { faces, .. } = shell {
++                    for face in faces.iter_mut().filter(|f| f.face < 2) {
++                        face.face ^= 1;
++                    }
++                }
++            }
++        }
++        if permute {
++            // Permuting a canonical record makes the input invalid. Both paths must
++            // reject it before any face numbers can be reused.
++            let rejected = crate::native::smlib_record_ordered(&record).err().unwrap().to_string();
++            assert!(rejected.contains("faces out of canonical order"), "{rejected}");
++            let failure = parallel::record_part(&record, &origins, false).err().unwrap();
++            assert!(failure.msg.contains("faces out of canonical order"), "{}", failure.msg);
++            continue;
++        }
++        let (old, numbering) = crate::native::smlib_record_ordered(&record).unwrap();
++        let (canonical, order, _, report) = old.to_native_prepared().unwrap();
++        let original = numbering.unwrap_or_default();
++        let mut expected = vec![0; origins.len()];
++        for i in 0..origins.len() {
++            let dest = order.faces.get(i).copied().unwrap_or(i);
++            expected[dest] = origins[original.faces.get(i).copied().unwrap_or(i)];
++        }
++
++        let trace = Run::new();
++        let part = trace.within(|| parallel::record_part(&record, &origins, false)).map_err(|e| e.msg).unwrap();
++        assert_eq!(trace.take().iter().filter(|e| matches!(e, Event::Export { .. })).count(), 1);
++        assert_eq!(part.body.record(), &canonical);
++        assert_eq!(part.face_origin, expected);
++        assert_eq!(part.split_edges, report.split_edges);
++    }
++}
++
++#[test]
++fn step_body_retries_only_a_failed_numbering_probe() {
++    let mut attempts = [Err("probe"), Ok(17)].into_iter();
++    assert_eq!(parallel::export_for_step(|| attempts.next().unwrap()), Ok((17, false)));
++    let mut refused = [Err::<(), _>("probe"), Err("body")].into_iter();
++    assert_eq!(parallel::export_for_step(|| refused.next().unwrap()), Err("body"));
++}
++
+ /// SMLib's refusal of a face by its index in the record (NIST CTC 02's face whose NURBS form is
+ /// not its analytic surface, which SMLib numbers 90) names the file's face, so the face is left
+ /// out and the import's warning says which: "face #1202".
+@@ -7471,6 +7668,22 @@ fn a_parts_material_reaches_a_solid_it_maps() {
+            #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
+         + &material_property(700, "#50", "Steel", "7850.");
+     assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
++    // The link can be a later record of a complex entity. The index must still
++    // schedule the material reader even if no simple link exists.
++    let complex = mapped
++        .lines()
++        .map(|line| {
++            if line.contains("=PROPERTY_DEFINITION_REPRESENTATION(") {
++                line.replace("=PROPERTY_DEFINITION_REPRESENTATION(", "=(REPRESENTATION_ITEM('')PROPERTY_DEFINITION_REPRESENTATION(")
++                    .replace(");", "));")
++            } else {
++                line.to_string()
++            }
++        })
++        .collect::<Vec<_>>()
++        .join("\n");
++    assert_ne!(mapped.trim(), complex);
++    assert_eq!(cube_with(&complex), vec![(101, file("Steel", 7.85))]);
+ }
+ 
+ /// Two parts whose shapes are the one representation of the cube, each with a material of its own
+@@ -8655,6 +8868,86 @@ fn the_background_heal_is_the_same_whatever_the_threads() {
+     }
+ }
+ 
++/// A spare lane sees the exact same first check jobs as a real conversion. An item may
++/// have several failing classes but only one source attempt.
++#[cfg(not(target_arch = "wasm32"))]
++fn step_early_heal_jobs(placements: &[M4]) -> (Vec<checks::Job>, checks::Heals, Arc<parallel::EarlyHeals>) {
++    let (jobs, mut heals) = part_jobs(&hair_step_body(3e-4, 1e-3), placements);
++    let mut reading = StepReading::with_workers(&boxes_step(1, "early source"), 4).unwrap();
++    let rd = &mut reading.rd;
++    rd.check_jobs = jobs;
++    let mut queue = parallel::Queue::test_queue(4, rd.plan.len());
++    let early = queue.check_ahead(true).unwrap();
++    queue.fill(rd);
++    for _ in &rd.check_jobs {
++        assert!(queue.run_idle_check_for_test());
++    }
++    assert_eq!(early.pending_len(), 1);
++    assert_eq!(early.running(), 0);
++    heals.early = Some(early.clone());
++    (std::mem::take(&mut rd.check_jobs), heals, early)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_heals_one_source_and_rechecks_every_class() {
++    let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
++    let places = [translation([5.0, 0.0, 0.0]), stretch, IDENTITY, translation([0.0, 7.0, 0.0])];
++    let (plain, baseline) = heal_run(&hair_step_body(3e-4, 1e-3), &places, 1);
++    let (jobs, heals, early) = step_early_heal_jobs(&places);
++    let checks = ImportChecks::start(jobs, heals, 3, None);
++    assert_eq!(&*checks.wait().unwrap(), &plain);
++    assert_eq!(early.used.load(std::sync::atomic::Ordering::Relaxed), 1);
++    assert_eq!(early.pending_len(), 0);
++    let now = checks.heals().unwrap();
++    let base = baseline.unwrap();
++    assert_eq!(now.digest(), base.digest());
++    assert_eq!(now.bodies().len(), places.len());
++    for (a, b) in now.bodies().iter().zip(base.bodies()) {
++        assert_eq!((a.index, &a.face_origin, a.body.record()), (b.index, &b.face_origin, b.body.record()));
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_rejects_a_different_source_class_or_verdict() {
++    for changed in 0..6 {
++        let (mut jobs, _, early) = step_early_heal_jobs(&[IDENTITY]);
++        let checks::Outcome::NeedsRepair(mut own) = checks::check(&jobs[0]) else { panic!("the hair step should fail") };
++        let mut outcomes = [checks::Outcome::NeedsRepair(own.clone())];
++        match changed {
++            0 => jobs[0].item = 999,
++            1 => jobs[0].source = Arc::new((*jobs[0].source).clone()),
++            2 => jobs[0].m = translation([100.0, 0.0, 0.0]),
++            3 => outcomes[0] = checks::Outcome::Passes,
++            4 => jobs[0].m[3][0] = -0.0,
++            _ => own = failed_as_read(),
++        }
++        assert!(early.take(7, &jobs, &outcomes, &[0], &own).is_none());
++        assert_eq!(early.pending_len(), 0);
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_discards_stopped_heals_and_allows_retry() {
++    let (jobs, heals, early) = step_early_heal_jobs(&[IDENTITY]);
++    let stop = solidcraft_smlib::stop::Stop::new();
++    stop.stop();
++    let checks = ImportChecks::start(jobs, heals, 2, Some(stop));
++    assert!(checks.wait().is_none());
++    assert!(checks.heals().is_none());
++    assert_eq!(early.pending_len(), 0);
++    assert_eq!(early.used.load(std::sync::atomic::Ordering::Relaxed), 0);
++    let (jobs, heals, next) = step_early_heal_jobs(&[IDENTITY]);
++    let checks = ImportChecks::start(jobs, heals, 2, None);
++    assert!(checks.wait().is_some());
++    assert!(checks.heals().is_some());
++    assert_eq!(next.used.load(std::sync::atomic::Ordering::Relaxed), 1);
++    let mut single = parallel::Queue::test_queue(1, 0);
++    assert!(single.check_ahead(true).is_none());
++}
++
+ /// #17689: an import's checks heal in the background and say so when they end: a waiting import
+ /// has the healed bodies, a shared one has them in its checks once they end, and both report
+ /// the same.
+@@ -13139,3 +13432,29 @@ fn benchmark_structure_read() {
+     solidcraft_profile::set_enabled(false);
+     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+ }
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_shared_returns_the_same_settled_parts_in_order() {
++    let text = boxes_step(MAX_WINDOW + 1, "background work and conversion");
++    let reference = step_import_with_workers(&text, 1).unwrap();
++    let read = StepReading::with_workers(&text, 12).unwrap();
++    let shared = read.finish_shared().unwrap();
++    // ImportChecks compares running tasks by Arc identity. Compare both fully
++    // settled imports, including every applied repair and appended warning.
++    let completed = super::settled(std::sync::Arc::unwrap_or_clone(shared)).unwrap();
++    assert_same_import(&reference, &completed);
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn step_check_ahead_shared_stops_and_retries_before_the_next_full_window() {
++    let text = boxes_step(MAX_WINDOW + 3, "shared retry after cancellation");
++    let read = StepReading::with_workers(&text, 12).unwrap();
++    let stop = solidcraft_smlib::stop::Stop::new();
++    stop.stop();
++    assert!(stop.within(|| read.finish_shared()).is_err());
++    let fresh = StepReading::with_workers(&text, 12).unwrap().finish_shared().unwrap();
++    fresh.report.settled().unwrap();
++    assert_eq!(fresh.bodies.len(), MAX_WINDOW + 3);
++}
+diff --git a/solidcore/crates/solidcore-kernel/src/eval/pcurve.rs b/solidcore/crates/solidcore-kernel/src/eval/pcurve.rs
+index 7343625d4b2d84536860f991907fec816c76e198..1f6dc6fc7a8ffd2943ccfa9034b8767e988ad438 100644
+--- a/solidcore/crates/solidcore-kernel/src/eval/pcurve.rs
++++ b/solidcore/crates/solidcore-kernel/src/eval/pcurve.rs
+@@ -365,9 +365,57 @@ pub fn pcurves_within(
+     tolerance: f64,
+     domain: Option<[[f64; 2]; 2]>,
+ ) -> Result<Vec<Vec<Curve2>>> {
++    let (on, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
++    close_loops(&on, loops, each, tolerance)
++}
++
++/// A face's pcurves before or after aligning the periodic parameters of its loops.
++#[derive(Debug, PartialEq)]
++pub enum FacePcurves<C> {
++    /// Every use has its pcurve and the loops have been closed.
++    Closed(Vec<Vec<C>>),
++    /// The uses before closing any loop. Missing pcurves are left for the caller.
++    Open(Vec<Vec<Option<C>>>),
++}
++
++/// As [`pcurves_within`] if all uses have a pcurve. Otherwise return [`exact_pcurves`]'s
++/// unclosed loops, so the caller can supply the missing uses before closing any loop.
++///
++/// # Errors
++/// As [`exact_pcurves`], plus any error closing a complete face.
++pub fn pcurves_if_complete(
++    surface_record: &Surface,
++    loops: &[Vec<EdgeUse<'_>>],
++    tolerance: f64,
++    domain: Option<[[f64; 2]; 2]>,
++) -> Result<FacePcurves<Curve2>> {
++    let (on, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
++    if each.iter().flatten().any(Result::is_err) {
++        return Ok(FacePcurves::Open(available(each)));
++    }
++    close_loops(&on, loops, each, tolerance).map(FacePcurves::Closed)
++}
++
++type PerUse = Vec<Vec<Result<Curve2>>>;
++
++fn face_pcurves(
++    surface_record: &Surface,
++    loops: &[Vec<EdgeUse<'_>>],
++    tolerance: f64,
++    domain: Option<[[f64; 2]; 2]>,
++) -> Result<(On, PerUse)> {
+     check_size(loops, tolerance)?;
+     let on = On::new(surface_record)?.within(domain);
+     let each = each_pcurve(surface_record, &on, loops, tolerance)?;
++    Ok((on, each))
++}
++
++fn close_loops(
++    on: &On,
++    loops: &[Vec<EdgeUse<'_>>],
++    each: PerUse,
++    tolerance: f64,
++) -> Result<Vec<Vec<Curve2>>> {
+     let mut out = Vec::new();
+     for (l, pcs) in loops.iter().zip(each) {
+         let mut fitted = Vec::new();
+@@ -389,12 +437,14 @@ pub fn exact_pcurves(
+     tolerance: f64,
+     domain: Option<[[f64; 2]; 2]>,
+ ) -> Result<Vec<Vec<Option<Curve2>>>> {
+-    check_size(loops, tolerance)?;
+-    let on = On::new(surface_record)?.within(domain);
+-    Ok(each_pcurve(surface_record, &on, loops, tolerance)?
+-        .into_iter()
++    let (_, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
++    Ok(available(each))
++}
++
++fn available(each: PerUse) -> Vec<Vec<Option<Curve2>>> {
++    each.into_iter()
+         .map(|l| l.into_iter().map(Result::ok).collect())
+-        .collect())
++        .collect()
+ }
+ 
+ /// The most control points along a direction of a patch or an edge [`boundary_iso`] proves
+@@ -1206,7 +1256,7 @@ fn each_pcurve(
+     on: &On,
+     loops: &[Vec<EdgeUse<'_>>],
+     tolerance: f64,
+-) -> Result<Vec<Vec<Result<Curve2>>>> {
++) -> Result<PerUse> {
+     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
+     // A seam edge used twice is worked out once.
+     let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
+@@ -1386,6 +1436,8 @@ struct On {
+     dom: Domain,
+     /// The face's own parameter box, where its kernel gives one.
+     face: Option<[[f64; 2]; 2]>,
++    #[cfg(test)]
++    projections: std::cell::Cell<usize>,
+ }
+ 
+ impl On {
+@@ -1398,6 +1450,8 @@ impl On {
+             starts: uv::Starts::default(),
+             dom,
+             face: None,
++            #[cfg(test)]
++            projections: std::cell::Cell::new(0),
+         })
+     }
+ 
+@@ -1657,11 +1711,15 @@ impl On {
+         // Within the record's tolerance, as the closed forms on analytic surfaces are, and never
+         // looser than rounding.
+         let exact = (0.5 * tol).max(EXACT * size);
+-        let line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline {
+-            knots: vec![t0, t0, t1, t1],
+-            points: vec![a, b],
++        // Test in order. The later candidates need two more projections, but none
++        // can change which line is first to lift within this same threshold.
++        let accepted = |a: [f64; 2], b: [f64; 2]| {
++            let pc = Curve2::Spline {
++                knots: vec![t0, t0, t1, t1],
++                points: vec![a, b],
++            };
++            self.lifts(&pc, curve, [t0, t1], exact).then_some(pc)
+         };
+-        let mut candidates = Vec::new();
+         let middle = self.project_in(pm, exact);
+         // Each end on the sheet of the edge's middle: an end on the seam of a closed form projects
+         // to either side of it, and on the far side the segment between the ends runs the wrong
+@@ -1680,39 +1738,38 @@ impl On {
+             self.project_in(p1, exact).map(sheet),
+         );
+         if let (Some(a), Some(b)) = ends {
+-            candidates.push(line(a, b));
+-        }
+-        // One parameter fixed where the edge's middle is (an end on a seam or at an apex may
+-        // project anywhere along it), the other from the ends.
+-        if let (Some(a), Some(b), Some(m)) = (ends.0, ends.1, middle) {
+-            candidates.push(line([m[0], a[1]], [m[0], b[1]]));
+-            candidates.push(line([a[0], m[1]], [b[0], m[1]]));
++            if let Some(pc) = accepted(a, b) {
++                return Some(pc);
++            }
++            // One parameter fixed where the edge's middle is (an end on a seam or at an
++            // apex may project anywhere along it), the other from the ends.
++            let m = middle?;
++            if let Some(pc) = accepted([m[0], a[1]], [m[0], b[1]])
++                .or_else(|| accepted([a[0], m[1]], [b[0], m[1]]))
++            {
++                return Some(pc);
++            }
+         }
+         // u or v moving at a steady pace in the edge's own parameter, the other fixed (or both
+         // moving): a rim on the face's quarter grid, its knots scaled or turned over (a closed
+         // rim's two ends are one point on the seam, so its pace is read inside it, from a quarter
+         // to three quarters along, unwrapped from the middle).
+-        if let Some(m) = self.project_in(pm, exact) {
+-            let tm = 0.5 * (t0 + t1);
+-            let (ta, tb) = (t0 + 0.25 * (t1 - t0), t0 + 0.75 * (t1 - t0));
+-            let near = |t: f64| curve.point(t).and_then(|p| self.project(p, Some(m), exact));
+-            if let (Some(a), Some(b)) = (near(ta), near(tb)) {
+-                let pace = [(b[0] - a[0]) / (tb - ta), (b[1] - a[1]) / (tb - ta)];
+-                let at = |t: f64, moving: [bool; 2]| {
+-                    let d = t - tm;
+-                    [
+-                        m[0] + if moving[0] { pace[0] * d } else { 0.0 },
+-                        m[1] + if moving[1] { pace[1] * d } else { 0.0 },
+-                    ]
+-                };
+-                for moving in [[true, false], [false, true], [true, true]] {
+-                    candidates.push(line(at(t0, moving), at(t1, moving)));
+-                }
+-            }
+-        }
+-        candidates
++        let m = middle?;
++        let tm = 0.5 * (t0 + t1);
++        let (ta, tb) = (t0 + 0.25 * (t1 - t0), t0 + 0.75 * (t1 - t0));
++        let near = |t: f64| curve.point(t).and_then(|p| self.project(p, Some(m), exact));
++        let (a, b) = (near(ta)?, near(tb)?);
++        let pace = [(b[0] - a[0]) / (tb - ta), (b[1] - a[1]) / (tb - ta)];
++        let at = |t: f64, moving: [bool; 2]| {
++            let d = t - tm;
++            [
++                m[0] + if moving[0] { pace[0] * d } else { 0.0 },
++                m[1] + if moving[1] { pace[1] * d } else { 0.0 },
++            ]
++        };
++        [[true, false], [false, true], [true, true]]
+             .into_iter()
+-            .find(|pc| self.lifts(pc, curve, [t0, t1], exact))
++            .find_map(|moving| accepted(at(t0, moving), at(t1, moving)))
+     }
+ 
+     /// Whether `pc` lifts onto `curve` within `target` along `range` (evenly, and inside its
+@@ -1763,6 +1820,8 @@ impl On {
+ 
+     /// The parameters of `p` within `accept`, from `near` (and unwrapped to it) when given.
+     fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
++        #[cfg(test)]
++        self.projections.set(self.projections.get() + 1);
+         let mut q = self.surface.project_with(&self.starts, p, near, accept)?;
+         if let Some(n) = near {
+             for ((x, nd), period) in q.iter_mut().zip(n).zip(self.dom.period) {
+@@ -2077,19 +2136,53 @@ fn move_by(c: &mut Curve2, d: usize, by: f64) {
+ 
+ /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
+ pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
+-    let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
+-        Curve2::Spline { knots, points } => {
+-            (knots, points.iter().map(|&[u, v]| [u, v, 1.0]).collect())
++    match c {
++        Curve2::Spline { knots, points } => eval_spline(knots, points, t),
++        Curve2::RationalSpline { knots, homogeneous } => {
++            eval_rational_spline(knots, homogeneous, t)
+         }
+-        Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
++    }
++}
++
++/// [`eval`] for a polynomial pcurve borrowed from a record.
++#[must_use]
++pub fn eval_spline(knots: &[f64], points: &[[f64; 2]], t: f64) -> Option<[f64; 2]> {
++    eval_points(knots, points.len(), t, |i| {
++        points.get(i).map(|&[u, v]| [u, v, 1.0])
++    })
++}
++
++/// [`eval`] for a rational pcurve with homogeneous `[u*w, v*w, w]` control points.
++#[must_use]
++pub fn eval_rational_spline(knots: &[f64], homogeneous: &[[f64; 3]], t: f64) -> Option<[f64; 2]> {
++    eval_points(knots, homogeneous.len(), t, |i| homogeneous.get(i).copied())
++}
++
++fn eval_points(
++    knots: &[f64],
++    count: usize,
++    t: f64,
++    point: impl Fn(usize) -> Option<[f64; 3]>,
++) -> Option<[f64; 2]> {
++    let p = knots.len().checked_sub(count.checked_add(1)?)?;
++    let span = find_span(knots, p, count, t)?;
++    // Both evaluators use A2.2 in the same arithmetic order. Keep the original span
++    // search, including its endpoint slack, and the unrestricted degree above W - 1.
++    let mut local = [0.0; solidcore_nurbs::W];
++    let wide;
++    let n = if p < solidcore_nurbs::W {
++        solidcore_nurbs::basis_funs(knots, span, p, t, &mut local)?;
++        local.get(..=p)?
++    } else {
++        wide = basis(knots, p, span, t)?;
++        wide.as_slice()
+     };
+-    let p = knots.len().checked_sub(h.len() + 1)?;
+-    let span = find_span(knots, p, h.len(), t)?;
+-    let n = basis(knots, p, span, t)?;
++    // Only p + 1 control points contribute. Keep the weight sum and division
++    // even on a polynomial curve, where normalising it away changes rounding.
+     let mut s = [0.0; 3];
+     for (j, nj) in n.iter().enumerate() {
+-        let q = h.get(span + j - p)?;
+-        for (a, x) in s.iter_mut().zip(q) {
++        let q = point(span + j - p)?;
++        for (a, x) in s.iter_mut().zip(&q) {
+             *a += nj * x;
+         }
+     }
+diff --git a/solidcore/crates/solidcore-kernel/src/eval/pcurve_tests.rs b/solidcore/crates/solidcore-kernel/src/eval/pcurve_tests.rs
+index e7c2a1634949a02d84c7999172f1a18ddb4a232c..02c92fa33a85be17c5cc930f974d78c092b31494 100644
+--- a/solidcore/crates/solidcore-kernel/src/eval/pcurve_tests.rs
++++ b/solidcore/crates/solidcore-kernel/src/eval/pcurve_tests.rs
+@@ -637,6 +637,40 @@ fn curves_without_a_closed_form_are_refused() {
+         );
+     }
+ }
++
++/// One missing pcurve leaves even a complete preceding loop unclosed, for the importer
++/// to supply its own curves. An invalid use is still an error for the entire face.
++#[test]
++fn an_incomplete_face_keeps_the_exact_uses_and_the_input_checks() {
++    let plane = Surface::Plane {
++        origin: [0.; 3],
++        u_axis: [1., 0., 0.],
++        v_axis: [0., 1., 0.],
++    };
++    let line = Curve::Line {
++        start: [0.; 3],
++        end: [1., 0., 0.],
++    };
++    let circle = Curve::Circle {
++        frame: about_z([3., 1., 0.], false),
++        radius: 2.,
++    };
++    let mut loops = one(&line, [0., 1.]);
++    let mut missing = one(&circle, [0., 3.]);
++    missing[0][0].edge = 1;
++    loops.extend(missing);
++    let expected = exact_pcurves(&plane, &loops, 1e-6, None).unwrap();
++    assert!(expected[0][0].is_some() && expected[1][0].is_none());
++    assert_eq!(
++        pcurves_if_complete(&plane, &loops, 1e-6, None),
++        Ok(FacePcurves::Open(expected))
++    );
++    loops[1][0].interval = [0., f64::NAN];
++    let error = exact_pcurves(&plane, &loops, 1e-6, None).unwrap_err();
++    assert!(matches!(error, Error::Invalid(_)));
++    assert_eq!(pcurves_if_complete(&plane, &loops, 1e-6, None), Err(error));
++}
++
+ /// The ends of each use in loop order and the loop's signed area in (u, v).
+ fn walk(l: &[EdgeUse<'_>], pcs: &[Curve2]) -> (Vec<([f64; 2], [f64; 2])>, f64) {
+     let mut ring = Vec::new();
+@@ -719,7 +753,14 @@ fn a_seam_used_twice_gets_pcurves_a_period_apart() {
+             given: None,
+         },
+     ];
+-    let pcs = &pcurves(&cylinder, std::slice::from_ref(&l), 1e-9).unwrap()[0];
++    let loops = std::slice::from_ref(&l);
++    let expected = pcurves(&cylinder, loops, 1e-9).unwrap();
++    let FacePcurves::Closed(closed) = pcurves_if_complete(&cylinder, loops, 1e-9, None).unwrap()
++    else {
++        panic!("the cylinder and its seam have exact pcurves");
++    };
++    assert_eq!(closed, expected);
++    let pcs = &closed[0];
+     let (ends, area) = walk(&l, pcs);
+     for k in 0..4 {
+         let (end, start) = (ends[k].1, ends[(k + 1) % 4].0);
+@@ -2580,6 +2621,100 @@ fn a_pcurves_derivative_is_answered_on_its_interval_and_only_in_numbers() {
+     assert_eq!(eval_d1(&far, 0.5), None);
+ }
+ 
++/// The former evaluation path materialised the full homogeneous array and used the
++/// unrestricted-degree basis for every query. Keep it as a bitwise oracle in tests.
++fn eval_full_polygon(c: &Curve2, t: f64) -> Option<[f64; 2]> {
++    let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
++        Curve2::Spline { knots, points } => {
++            (knots, points.iter().map(|&[u, v]| [u, v, 1.0]).collect())
++        }
++        Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
++    };
++    let p = knots.len().checked_sub(h.len() + 1)?;
++    let span = find_span(knots, p, h.len(), t)?;
++    let n = basis(knots, p, span, t)?;
++    let mut s = [0.0; 3];
++    for (j, nj) in n.iter().enumerate() {
++        let q = h.get(span + j - p)?;
++        for (a, x) in s.iter_mut().zip(q) {
++            *a += nj * x;
++        }
++    }
++    (s[2].abs() > 0.0).then(|| [s[0] / s[2], s[1] / s[2]])
++}
++
++#[test]
++fn borrowed_pcurve_evaluation_preserves_every_coordinate_bit() {
++    let mut curves = vec![
++        Curve2::Spline {
++            knots: Vec::new(),
++            points: Vec::new(),
++        },
++        Curve2::Spline {
++            knots: vec![-2., 2.],
++            points: vec![[-0., 3.]],
++        },
++        Curve2::RationalSpline {
++            knots: vec![-2., -2., 2., 2.],
++            homogeneous: vec![[1., 2., 1.], [3., 4., -1.]],
++        },
++    ];
++    // Repeated interior knots and both sides of the fixed-size basis limit.
++    for p in [1, 2, 3, 8, solidcore_nurbs::W - 1, solidcore_nurbs::W, 31] {
++        let mut knots = vec![-2.; p + 1];
++        knots.extend([-0.75, 0., 0.125, 1.]);
++        if p > 1 {
++            knots.insert(p + 3, 0.);
++        }
++        knots.extend(std::iter::repeat_n(2., p + 1));
++        let points: Vec<_> = (0..knots.len() - p - 1)
++            .map(|i| [i as f64 * -0.3, 1e6 + 1.0 / (1 + i) as f64])
++            .collect();
++        let homogeneous = points
++            .iter()
++            .enumerate()
++            .map(|(i, &[x, y])| {
++                let w = 0.125 * (i + 1) as f64;
++                [x * w, y * w, w]
++            })
++            .collect();
++        curves.push(Curve2::RationalSpline {
++            knots: knots.clone(),
++            homogeneous,
++        });
++        curves.push(Curve2::Spline { knots, points });
++    }
++    let bits = |p: Option<[f64; 2]>| p.map(|v| v.map(f64::to_bits));
++    for curve in &curves {
++        let special = [
++            f64::NAN,
++            f64::INFINITY,
++            f64::NEG_INFINITY,
++            -3.,
++            (-2.0_f64).next_down(),
++            -0.75,
++            -0.,
++            0.,
++            0.125_f64.next_down(),
++            0.125,
++            0.125_f64.next_up(),
++            1.,
++            2.0_f64.next_up(),
++            3.,
++        ];
++        for t in special
++            .into_iter()
++            .chain((0..=128).map(|i| f64::from(i) / 32. - 2.))
++        {
++            assert_eq!(
++                bits(eval(curve, t)),
++                bits(eval_full_polygon(curve, t)),
++                "{curve:?} at {t}"
++            );
++        }
++    }
++}
++
+ /// A degree-1 patch over [0, 1]² on the corners (0, 0, 0), (0, 10, 0), (10, 0, 0) and (10, 10,
+ /// `top`): not a parallelogram for a `top` other than 0, so not a plane ([`flat_patch`]).
+ fn twisted(top: f64) -> Surface {
+@@ -2613,6 +2748,50 @@ const SIDES: [([f64; 2], [f64; 2]); 4] = [
+     ([1., 0.], [1., 1.]),
+ ];
+ 
++/// The patch's straight sides need only their midpoint and ends. A curve with a
++/// nonuniform pace needs the two quarter points too. No search repeats the midpoint.
++#[test]
++fn spline_lines_project_each_needed_point_once() {
++    let surface = twisted(2.);
++    let tol = 1e-6;
++    for (a, b) in SIDES {
++        let edge = boundary_edge(2., a, b, 0.);
++        let on = On::new(&surface).unwrap();
++        let curve = CurveEval::new(&edge).unwrap();
++        let pc = on.along(&curve, [0., 1.], tol).unwrap();
++        assert_eq!(on.projections.get(), 3);
++        assert!(lift_error(&surface, &edge, [0., 1.], &pc) <= 0.5 * tol);
++    }
++    // x = 4t + 6t^2 along v = 0: no straight parameter line has this pace.
++    let uneven = Curve::Spline {
++        knots: vec![0., 0., 0., 1., 1., 1.],
++        points: vec![[0.; 3], [2., 0., 0.], [10., 0., 0.]],
++    };
++    let far = boundary_edge(2., [0., 0.], [1., 0.], 5.);
++    for (edge, count) in [(&uneven, 5), (&far, 3)] {
++        let on = On::new(&surface).unwrap();
++        let curve = CurveEval::new(edge).unwrap();
++        assert!(on.along(&curve, [0., 1.], tol).is_none());
++        assert_eq!(on.projections.get(), count);
++    }
++}
++
++/// A candidate within the projection's rounding allowance must still pass the
++/// edge's tighter final lift test. The offset here lies between those thresholds.
++#[test]
++fn a_line_within_rounding_still_has_to_meet_the_edge_tolerance() {
++    let (surface, edge) = metres_edge(1e-6);
++    let on = On::new(&surface).unwrap();
++    let curve = CurveEval::new(&edge).unwrap();
++    let tol = 1e-7;
++    let pc = on.along(&curve, [0., 1.], tol).unwrap();
++    assert!(!on.lifts(&pc, &curve, [0., 1.], 0.5 * tol));
++    assert!(matches!(
++        on.pcurve(&edge, &curve, [0., 1.], tol),
++        Err(Error::Failed(_))
++    ));
++}
++
+ /// A whole boundary curve of a patch gets the straight (u, v) line along it by a proved bound,
+ /// whatever its offset within the cap, running either way; and the bound is the gap it has.
+ #[test]
+diff --git a/solidcore/crates/solidcore-kernel/src/geom/nurbs_enclosure.rs b/solidcore/crates/solidcore-kernel/src/geom/nurbs_enclosure.rs
+index 278321ac80474508713f1f7905110c7d05e337ef..9b8778381f47a64363629510b6630500550a056a 100644
+--- a/solidcore/crates/solidcore-kernel/src/geom/nurbs_enclosure.rs
++++ b/solidcore/crates/solidcore-kernel/src/geom/nurbs_enclosure.rs
+@@ -241,6 +241,69 @@ fn middle_derivatives(
+     um: f64,
+     vm: f64,
+     about: Option<[f64; 3]>,
++) -> Vec<[Ivl; 4]> {
++    if cn.p == 3 && cn.q == 3 && about.is_none() {
++        return bicubic_middle(cn, ku, kv, um, vm);
++    }
++    middle_derivatives_general(cn, ku, kv, um, vm, about)
++}
++
++/// `basis * Ivl::from(value)` for one control coordinate, with the same outward
++/// rounding as the point-operand branch of `Ivl::mul`. Its scalar products are the
++/// IEEE products (including underflow). Either NaN still gives the whole line.
++/// The two possible signed zeros both widen to the same ends in `Ivl::checked`.
++#[inline]
++fn control_product(basis: Ivl, value: f64) -> Ivl {
++    let a = basis.lo * value;
++    let b = basis.hi * value;
++    if b < a {
++        Ivl::checked(b, a)
++    } else {
++        Ivl::checked(a, b)
++    }
++}
++
++/// An unshifted bicubic piece uses the same sixteen homogeneous control points
++/// for all sixteen derivative orders. Read the checked coordinates once. Each
++/// sum still runs in (i, j) order with the same rounded product and addition per
++/// term. Separating the two sums would change the width of the enclosure.
++fn bicubic_middle(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
++    let mut nu = [IZ; 16];
++    let mut nv = [IZ; 16];
++    ders_basis_into(&cn.u, ku, 3, Ivl::from(um), 3, &mut nu);
++    ders_basis_into(&cn.v, kv, 3, Ivl::from(vm), 3, &mut nv);
++    let mut controls = [[[0.0; 4]; 4]; 4];
++    for (i, row) in controls.iter_mut().enumerate() {
++        for (j, point) in row.iter_mut().enumerate() {
++            let li = 4 * ((ku + i - 3) * cn.nv + (kv + j - 3));
++            *point = core::array::from_fn(|e| pw_at(&cn.pw, li + e));
++        }
++    }
++    let mut hm = vec![[IZ; 4]; 16];
++    for (u, out) in nu.chunks_exact(4).zip(hm.chunks_exact_mut(4)) {
++        for (v, slot) in nv.chunks_exact(4).zip(out) {
++            let mut h = [IZ; 4];
++            for (&nui, row) in u.iter().zip(&controls) {
++                for (&nvj, point) in v.iter().zip(row) {
++                    let c = nui * nvj;
++                    for (sum, &value) in h.iter_mut().zip(point) {
++                        *sum = *sum + control_product(c, value);
++                    }
++                }
++            }
++            *slot = h;
++        }
++    }
++    hm
++}
++
++fn middle_derivatives_general(
++    cn: &Nurbs,
++    ku: usize,
++    kv: usize,
++    um: f64,
++    vm: f64,
++    about: Option<[f64; 3]>,
+ ) -> Vec<[Ivl; 4]> {
+     let (la, lb) = (cn.p, cn.q);
+     let nu_cols = la + 1;
+@@ -837,6 +900,80 @@ mod memo_tests {
+         }
+     }
+ 
++    #[test]
++    fn bicubic_control_products_match_the_interval_operator_bit_for_bit() {
++        let values = [
++            f64::NEG_INFINITY,
++            -f64::MAX,
++            -3.25,
++            -1e-300,
++            -0.0,
++            0.0,
++            f64::from_bits(1),
++            f64::MIN_POSITIVE,
++            1e-300,
++            1e-12,
++            1.0,
++            3.25,
++            f64::MAX,
++            f64::INFINITY,
++            f64::NAN,
++        ];
++        let bits = |v: Ivl| [v.lo.to_bits(), v.hi.to_bits()];
++        for lo in values {
++            for hi in values {
++                let c = Ivl::new(lo, hi);
++                for x in values {
++                    assert_eq!(
++                        bits(control_product(c, x)),
++                        bits(c * Ivl::from(x)),
++                        "{c:?} times {x:?}",
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn bicubic_middle_matches_every_general_derivative_bit_for_bit() {
++        let original = net();
++        let mut plain = original.clone();
++        for p in plain.pw.chunks_exact_mut(4) {
++            p[0] -= 100_000.0;
++            p[1] *= -1.0;
++            p[3] = 1.0;
++        }
++        // A short row must still read NaN through pw_at.
++        let mut short = original.clone();
++        short.pw.truncate(short.pw.len() - 3);
++        let bits = |table: Vec<[Ivl; 4]>| {
++            table
++                .into_iter()
++                .map(|h| h.map(|v| [v.lo.to_bits(), v.hi.to_bits()]))
++                .collect::<Vec<_>>()
++        };
++        for n in [original, plain, short] {
++            for (ku, u) in [
++                (3, -1e-10),
++                (3, 0.0),
++                (3, 0.37),
++                (3, 0.7),
++                (4, 0.7),
++                (4, 1.1),
++                (4, 2.0),
++                (4, 2.000_001),
++            ] {
++                for v in [-1e-8, 0.0, 0.125, 0.61, 1.0, 1.000_001] {
++                    assert_eq!(
++                        bits(middle_derivatives(&n, ku, 3, u, v, None)),
++                        bits(middle_derivatives_general(&n, ku, 3, u, v, None)),
++                        "span {ku}, middle ({u}, {v})",
++                    );
++                }
++            }
++        }
++    }
++
+     /// An enclosure taken through the memo, filled or not, is the one computed afresh, bit
+     /// for bit, for every order, box and point the certified pass asks of a net.
+     #[test]
+diff --git a/solidcore/crates/solidcore-kernel/src/heal/partial_coincidence.rs b/solidcore/crates/solidcore-kernel/src/heal/partial_coincidence.rs
+index 9f7021f2cac2135a35b9c15d16ac7fccf381b310..96a89083141c794b9ffee4f3404a89d0d105611f 100644
+--- a/solidcore/crates/solidcore-kernel/src/heal/partial_coincidence.rs
++++ b/solidcore/crates/solidcore-kernel/src/heal/partial_coincidence.rs
+@@ -48,7 +48,7 @@ use super::coincident_edges;
+ use super::tolerance_defects::{
+     affected_faces, b_spline_of, curve_of, face_incident_edges, grow_plane_domain_for_trim,
+     invalid, local_check, midpoint, plane_map, positive, rebind_affected_edges,
+-    reset_vertex_gap_caches, within, Healed, GAP_SHARE, MAX_EDGES,
++    reset_vertex_gap_caches, within, Healed, LocalCheck, GAP_SHARE, MAX_EDGES,
+ };
+ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+ 
+@@ -207,6 +207,125 @@ fn face_has_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> bool {
+     false
+ }
+ 
++/// Splitting a triangular loop can try each of its three corners in both directions.
++/// Each refusal restores the exact snapshot, and the first accepted split ends the
++/// loop. Between attempts only the validation itself can have materialised a trim,
++/// an analytic curve's NURB or one of the gap / UV slots (including a sibling use).
++/// Keep one successful pre-edit check, only for this loop and only when it left all
++/// those inputs intact. The edited candidate is always checked independently.
++#[derive(Default)]
++struct TriangleBefore {
++    input: Option<TriangleInput>,
++    checked: Option<LocalCheck>,
++    #[cfg(test)]
++    hits: usize,
++}
++
++#[derive(PartialEq)]
++struct TriangleInput {
++    faces: Vec<FaceId>,
++    edges: Vec<EdgeId>,
++    slots: Vec<u64>,
++}
++
++impl TriangleInput {
++    fn of(k: &Kernel, b: &Brep, faces: &[FaceId], edges: &[EdgeId]) -> Option<Self> {
++        if !k.memoize_curve_caches
++            || k.cancel_token()
++                .is_some_and(crate::kernel::CancelToken::requires_work_polls)
++            || b.naming() == NamingScheme::Unknown
++            || !faces.iter().all(|&f| {
++                matches!(
++                    crate::topology::trimming_tools::face_uv_curves_present(b, f),
++                    Ok(true)
++                )
++            })
++        {
++            return None;
++        }
++        // Only LocalCheck::regressed_from consumes this check: the failure-class
++        // multiplicities, domain counts and sorted incident edges are independent of
++        // the direction from which the same faces were reached. Keep duplicates.
++        let mut faces = faces.to_vec();
++        faces.sort_unstable();
++        Some(Self {
++            faces,
++            edges: edges.to_vec(),
++            slots: Self::slots(b),
++        })
++    }
++
++    fn slots(b: &Brep) -> Vec<u64> {
++        let ready = |curve: Option<&Curve>| match curve.map(Curve::kind) {
++            None => 0,
++            Some(CurveKind::Line(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
++            Some(CurveKind::Ellipse(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
++            Some(CurveKind::Hyperbola(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
++            Some(CurveKind::Parabola(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
++            Some(_) => 2,
++        };
++        let mut slots = Vec::new();
++        slots.extend(b.edges().iter().map(|(_, e)| ready(e.curve.as_ref())));
++        for (_, eu) in b.edgeuses().iter() {
++            let (a, z) = (eu.max_edge_face_gap, eu.edge_ccw_edge_gap);
++            slots.extend([
++                ready(eu.uv_trim_curve.as_ref()),
++                a.edgeuse.map_or(u64::MAX, |id| u64::from(id.index())),
++                a.gap_3d.to_bits(),
++                a.edge_t.to_bits(),
++                a.face_uv.x.to_bits(),
++                a.face_uv.y.to_bits(),
++                z.edgeuse0.map_or(u64::MAX, |id| u64::from(id.index())),
++                z.edgeuse1.map_or(u64::MAX, |id| u64::from(id.index())),
++                z.gap_3d.to_bits(),
++                z.edge_t0.to_bits(),
++                z.edge_t1.to_bits(),
++            ]);
++        }
++        for (_, vu) in b.vertexuses().iter() {
++            let (a, z) = (vu.vertex_edge_gap, vu.vertex_face_gap);
++            slots.extend([
++                a.vertexuse.map_or(u64::MAX, |id| u64::from(id.index())),
++                a.gap_3d.to_bits(),
++                a.edge_t.to_bits(),
++                z.vertexuse.map_or(u64::MAX, |id| u64::from(id.index())),
++                z.gap_3d.to_bits(),
++                z.face_uv.x.to_bits(),
++                z.face_uv.y.to_bits(),
++                vu.uv_point.x.to_bits(),
++                vu.uv_point.y.to_bits(),
++            ]);
++        }
++        slots
++    }
++}
++
++impl TriangleBefore {
++    fn check(
++        &mut self,
++        k: &mut Kernel,
++        b: &mut Brep,
++        faces: &[FaceId],
++        edges: &[EdgeId],
++    ) -> Result<Option<&LocalCheck>> {
++        let input = TriangleInput::of(k, b, faces, edges);
++        if input.is_some() && input == self.input {
++            k.check_cancelled(OP)?;
++            #[cfg(test)]
++            {
++                self.hits += 1;
++            }
++            return Ok(self.checked.as_ref());
++        }
++        self.input = None;
++        self.checked = local_check(k, b, faces, edges)?;
++        if self.checked.is_some() {
++            self.input = input.filter(|before| before.slots == TriangleInput::slots(b));
++        }
++        Ok(self.checked.as_ref())
++    }
++}
++
+ /// Runs `op` inside a standing snapshot of `b`, verifying `validate_pointers`, zero tolerance
+ /// growth, local check non-regression, and no newly introduced loop crossing or missing-seam
+ /// sector on `watch_faces`. Rolls `b` back cleanly when `op` returns `Ok(false)` or a check fails.
+@@ -216,6 +335,7 @@ fn try_with_rollback<F>(
+     extra_edge_tol_cap: f64,
+     extra_vertex_tol_cap: f64,
+     watch_faces: &[FaceId],
++    triangle: Option<&mut TriangleBefore>,
+     op: F,
+ ) -> Result<bool>
+ where
+@@ -226,7 +346,13 @@ where
+     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
+ 
+     let before_edges = face_incident_edges(b, watch_faces)?;
+-    let before_local = local_check(k, b, watch_faces, &before_edges)?;
++    let fresh;
++    let before_local = if let Some(triangle) = triangle {
++        triangle.check(k, b, watch_faces, &before_edges)?
++    } else {
++        fresh = local_check(k, b, watch_faces, &before_edges)?;
++        fresh.as_ref()
++    };
+ 
+     let mut before_state = Vec::new();
+     for &f in watch_faces {
+@@ -291,7 +417,7 @@ where
+         }
+     }
+ 
+-    if let Some(before_local) = before_local.as_ref() {
++    if let Some(before_local) = before_local {
+         let live_after_edges: Vec<EdgeId> = before_edges
+             .into_iter()
+             .filter(|&e| b.edge(e).is_ok())
+@@ -326,6 +452,29 @@ fn try_with_rollback_env<F>(
+     watch_faces: &[FaceId],
+     op: F,
+ ) -> Result<bool>
++where
++    F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
++{
++    try_with_rollback_env_before(
++        k,
++        b,
++        env,
++        [extra_edge_tol_cap, extra_vertex_tol_cap],
++        watch_faces,
++        None,
++        op,
++    )
++}
++
++fn try_with_rollback_env_before<F>(
++    k: &mut Kernel,
++    b: &mut Brep,
++    env: &mut NotifyEnv<'_>,
++    [extra_edge_tol_cap, extra_vertex_tol_cap]: [f64; 2],
++    watch_faces: &[FaceId],
++    triangle: Option<&mut TriangleBefore>,
++    op: F,
++) -> Result<bool>
+ where
+     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
+ {
+@@ -343,6 +492,7 @@ where
+             extra_edge_tol_cap,
+             extra_vertex_tol_cap,
+             watch_faces,
++            triangle,
+             |k, b| op(k, b, &mut *env),
+         )
+     }));
+@@ -1298,7 +1448,7 @@ fn rebuild_degenerate_trims_on_valid_edges(
+         else {
+             continue;
+         };
+-        let done = try_with_rollback(k, b, 0.0, 0.0, &faces, |k, b| {
++        let done = try_with_rollback(k, b, 0.0, 0.0, &faces, None, |k, b| {
+             remake_trims_certified(k, b, e, &gaps)?;
+             for eu in edge::edgeuses(b, e, None, None)? {
+                 if is_trim_degenerate(k, b, e, eu)? {
+@@ -2269,8 +2419,8 @@ fn try_split_hairpin(
+     env: &mut NotifyEnv<'_>,
+     face: FaceId,
+     loop_id: LoopId,
+-    eu_a: EdgeuseId,
+-    eu_b: EdgeuseId,
++    [eu_a, eu_b]: [EdgeuseId; 2],
++    mut triangle: Option<&mut TriangleBefore>,
+ ) -> Result<Option<(f64, Option<f64>)>> {
+     for sides in coincident_edges::split_hairpin_sides(b, face, loop_id, eu_a, eu_b)? {
+         let coincident_edges::SplitHairpinSides {
+@@ -2334,34 +2484,43 @@ fn try_split_hairpin(
+             }
+             let mut bound_out = 0.0_f64;
+             let mut collapsed_bound_out: Option<f64> = None;
+-            let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
+-                if let Some(p) = snap_to {
+-                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
++            let ok = try_with_rollback_env_before(
++                k,
++                b,
++                env,
++                [long_tol, max_v_tol],
++                &watch,
++                triangle.as_deref_mut(),
++                |k, b, env| {
++                    if let Some(p) = snap_to {
++                        if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
++                            return Ok(false);
++                        }
++                    }
++                    let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
++                    else {
+                         return Ok(false);
++                    };
++                    let Ok(d) =
++                        coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
++                    else {
++                        return Ok(false);
++                    };
++                    let live: Vec<FaceId> = watch
++                        .iter()
++                        .copied()
++                        .filter(|&f| b.face(f).is_ok())
++                        .collect();
++                    rebind_affected_edges(b, env, &face_incident_edges(b, &live)?)?;
++                    if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
++                        collapsed_bound_out = Some(cplan.bound);
++                        delete_face_preserving_edges_in_edit(k, b, env, face)?;
++                        apply_three_face_stitch(k, b, env, cplan)?;
+                     }
+-                }
+-                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+-                else {
+-                    return Ok(false);
+-                };
+-                let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
+-                else {
+-                    return Ok(false);
+-                };
+-                let live: Vec<FaceId> = watch
+-                    .iter()
+-                    .copied()
+-                    .filter(|&f| b.face(f).is_ok())
+-                    .collect();
+-                rebind_affected_edges(b, env, &face_incident_edges(b, &live)?)?;
+-                if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
+-                    collapsed_bound_out = Some(cplan.bound);
+-                    delete_face_preserving_edges_in_edit(k, b, env, face)?;
+-                    apply_three_face_stitch(k, b, env, cplan)?;
+-                }
+-                bound_out = d;
+-                Ok(true)
+-            })?;
++                    bound_out = d;
++                    Ok(true)
++                },
++            )?;
+             if ok {
+                 return Ok(Some((bound_out, collapsed_bound_out)));
+             }
+@@ -2422,6 +2581,8 @@ fn fold_hairpins_round(
+             if eus.len() < 3 {
+                 continue;
+             }
++            // A triangle only tries splits. The first one kept breaks this loop.
++            let mut triangle = (eus.len() == 3).then(TriangleBefore::default);
+             for i in 0..eus.len() {
+                 let Some(&eu_a) = eus.get(i) else {
+                     continue;
+@@ -2493,7 +2654,7 @@ fn fold_hairpins_round(
+ 
+                 // 3. Asymmetric partial-coincidence split + fold (works on >= 3 edges because splitting increases edge count by 1 before folding 2).
+                 if let Some((d, collapsed_bound)) =
+-                    try_split_hairpin(k, b, env, f, loop_id, eu_a, eu_b)?
++                    try_split_hairpin(k, b, env, f, loop_id, [eu_a, eu_b], triangle.as_mut())?
+                 {
+                     healed.partial_folded_hairpins += 1;
+                     healed.collapsed_sliver_vertices += 1;
+@@ -2958,7 +3119,7 @@ fn repair_trim_pole_spans_on_valid_edges(
+                 None
+             };
+             let mut replaced_trim = Some(cur_curve);
+-            let done = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
++            let done = try_with_rollback(k, b, 0.0, 0.0, &[f], None, |k, b| {
+                 let Some(new_trim) = replaced_trim.take() else {
+                     return Ok(false);
+                 };
+@@ -3013,6 +3174,96 @@ mod tests {
+     use crate::surface::plane::Plane;
+     use crate::surface::surface::Surface;
+ 
++    #[test]
++    fn triangle_before_reuses_only_a_restored_stable_neighbourhood() {
++        use super::{
++            face_incident_edges, local_check, try_with_rollback, TriangleBefore, TriangleInput,
++        };
++        use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
++
++        let mut k = Kernel {
++            memoize_curve_caches: true,
++            ..Kernel::default()
++        };
++        let mut b =
++            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
++                .unwrap();
++        let mut faces = b.face_list().to_vec();
++        for &f in &faces {
++            if !face_uv_curves_present(&b, f).unwrap() {
++                create_uv_trim_curves(&k, &mut b, f).unwrap();
++            }
++        }
++        let edges = face_incident_edges(&b, &faces).unwrap();
++        let e = edges[0];
++        let original = b.edge(e).unwrap().tolerance.to_bits();
++        let mut before = TriangleBefore::default();
++        // First materialise the lazy gaps, then approach from different corners.
++        local_check(&mut k, &mut b, &faces, &edges)
++            .unwrap()
++            .unwrap();
++        for _ in 0..4 {
++            let kept = try_with_rollback(
++                &mut k,
++                &mut b,
++                0.0,
++                0.0,
++                &faces,
++                Some(&mut before),
++                |_, b| {
++                    b.edge_mut(e)?.tolerance = 99.0;
++                    Ok(false)
++                },
++            )
++            .unwrap();
++            assert!(!kept);
++            assert_eq!(b.edge(e).unwrap().tolerance.to_bits(), original);
++            faces.rotate_left(1);
++        }
++        assert!(before.hits > 0);
++        let saved = TriangleInput::slots(&b);
++        let prior = before.checked.as_ref().unwrap();
++        let fresh = local_check(&mut k, &mut b, &faces, &edges)
++            .unwrap()
++            .unwrap();
++        assert!(!fresh.regressed_from(prior) && !prior.regressed_from(&fresh));
++        assert_eq!(saved, TriangleInput::slots(&b));
++        let hits = before.hits;
++        k.memoize_curve_caches = false;
++        before.check(&mut k, &mut b, &faces, &edges).unwrap();
++        assert_eq!(before.hits, hits);
++        k.memoize_curve_caches = true;
++        before.check(&mut k, &mut b, &faces, &edges).unwrap();
++        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
++        assert!(matches!(
++            before.check(&mut k, &mut b, &faces, &edges),
++            Err(crate::SolidError::OutOfFuel { .. })
++        ));
++        assert_eq!(before.hits, hits);
++    }
++
++    #[test]
++    fn triangle_before_distinguishes_gap_bits_and_missing_inputs() {
++        use super::TriangleInput;
++        use crate::topology::{Brep, Edgeuse, Vertexuse};
++        let mut b = Brep::new();
++        let k = Kernel {
++            memoize_curve_caches: true,
++            ..Kernel::default()
++        };
++        assert!(TriangleInput::of(&k, &b, &[], &[]).is_none());
++        b.use_arena_naming().unwrap();
++        let eu = b.add_edgeuse_record(Edgeuse::default()).unwrap();
++        let vu = b.add_vertexuse_record(Vertexuse::default()).unwrap();
++        b.vertexuse_mut(vu).unwrap().uv_point.x = 0.0;
++        let baseline = TriangleInput::slots(&b);
++        b.vertexuse_mut(vu).unwrap().uv_point.x = -0.0;
++        assert_ne!(TriangleInput::slots(&b), baseline);
++        b.vertexuse_mut(vu).unwrap().uv_point.x = 0.0;
++        b.edgeuse_mut(eu).unwrap().max_edge_face_gap.gap_3d = 0.125;
++        assert_ne!(TriangleInput::slots(&b), baseline);
++    }
++
+     fn cubic_through(pts: [[f64; 3]; 4]) -> Curve {
+         let cpts: Vec<CPoint> = pts
+             .iter()
+diff --git a/solidcore/crates/solidcore-kernel/src/heal/stitch/bounds.rs b/solidcore/crates/solidcore-kernel/src/heal/stitch/bounds.rs
+index 1159bec9705b39d5c446449059c6c3171c665773..34dc3f81105c1a1cbdf19334ce5ed8dc2de1e530 100644
+--- a/solidcore/crates/solidcore-kernel/src/heal/stitch/bounds.rs
++++ b/solidcore/crates/solidcore-kernel/src/heal/stitch/bounds.rs
+@@ -55,6 +55,7 @@ use crate::curve::line::Line;
+ use crate::curve::tangent_field::TangentFieldCurve;
+ use crate::geom::extent1d::Extent1d;
+ use crate::math::{Point3, EFF_ZERO};
++use crate::nurbs::b_spline_curve::BSplineCurve;
+ use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, SurfParamType};
+ use crate::nurbs::crv_basic::Curve as Nurbs;
+ use crate::nurbs::knots::MAX_DEGREE;
+@@ -1665,10 +1666,10 @@ impl<'a> Celled<'a> {
+ /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
+ /// is halved like any other.
+ fn centred(
+-    first: &Curve,
++    p_curve: &Celled<'_>,
+     a: [f64; 2],
+     ar: Ivl,
+-    second: &Curve,
++    q_curve: &Celled<'_>,
+     b: [f64; 2],
+     br: Ivl,
+ ) -> Result<f64> {
+@@ -1679,7 +1680,6 @@ fn centred(
+     };
+     let da = Ivl::from(a[1]) - Ivl::from(a[0]);
+     let db = Ivl::from(b[1]) - Ivl::from(b[0]);
+-    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
+     let cell = |s0: f64, s1: f64| -> Result<(f64, bool)> {
+         let s = Ivl::new(s0, s1);
+         let (x, y) = (mapped(a, s, ar), mapped(b, s, br));
+@@ -1749,13 +1749,86 @@ fn centred(
+     Ok(upper)
+ }
+ 
++/// For validated curves sharing a positive rational basis and the same parameter,
++/// the difference is a convex combination of dehomogenized control-point differences.
++/// The bound applies on every subinterval, and proves identity exactly.
++fn common_basis_bound(x: &Nurbs, y: &Nurbs) -> Result<Option<f64>> {
++    if x.degree() != y.degree()
++        || x.knots() != y.knots()
++        || !x.cpts().iter().zip(y.cpts()).all(|(p, q)| p.w == q.w)
++    {
++        return Ok(None);
++    }
++    let mut upper = 0.0_f64;
++    for (&p, &q) in x.cpts().iter().zip(y.cpts()) {
++        let p = homogeneous(p)?;
++        let q = homogeneous(q)?;
++        let delta = difference(
++            [at(&p, 0)?, at(&p, 1)?, at(&p, 2)?],
++            [at(&q, 0)?, at(&q, 1)?, at(&q, 2)?],
++        );
++        let w = at(&p, 3)?;
++        upper = upper.max(norm(delta.map(|d| {
++            if d == Ivl::from(0.0) {
++                d
++            } else {
++                d / w
++            }
++        }))?);
++    }
++    Ok(Some(upper))
++}
++
++/// Maximum of [`curves`] over the positive spans of a pair of trims. The first span
++/// checks both splines' complete storage. Subsequent spans still check each parameter
++/// range, and retain their own subdivision budget when the bases differ.
++pub(crate) fn spline_span_gap(
++    first: &BSplineCurve,
++    second: &BSplineCurve,
++    cuts: &[f64],
++) -> Result<f64> {
++    let mut spans = cuts.windows(2).filter_map(|w| match *w {
++        [a, b] if a < b => Some([a, b]),
++        _ => None,
++    });
++    let Some(a) = spans.next() else {
++        return Ok(0.0);
++    };
++    let ar = checked_range(a)?;
++    let x = first
++        .gw_nurb()
++        .ok_or_else(|| invalid("missing spline data"))?;
++    let y = second
++        .gw_nurb()
++        .ok_or_else(|| invalid("missing spline data"))?;
++    validate(x, ar)?;
++    validate(y, ar)?;
++    let remaining = spans.map(|span| -> Result<_> {
++        let range = checked_range(span)?;
++        validate_range(x, range)?;
++        validate_range(y, range)?;
++        Ok((span, range))
++    });
++    if let Some(upper) = common_basis_bound(x, y)? {
++        for next in remaining {
++            next?;
++        }
++        return Ok(upper);
++    }
++    let p = Celled::Spline(x, spline_data(x)?);
++    let q = Celled::Spline(y, spline_data(y)?);
++    let mut upper = 0.0_f64;
++    for next in core::iter::once(Ok((a, ar))).chain(remaining) {
++        let (span, range) = next?;
++        upper = upper.max(centred(&p, span, range, &q, span, range)?);
++    }
++    Ok(upper)
++}
++
+ /// Bounds both directed curve gaps under the stated endpoint correspondence.
+ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+     let ar = checked_range(a)?;
+     let br = checked_range(b)?;
+-    // With a common positive rational basis the difference is a convex combination
+-    // of the dehomogenized control-point differences. This also proves identity
+-    // exactly, without subtracting independently widened position boxes.
+     if a == b {
+         if let (CurveKind::Conic(x), CurveKind::Conic(y)) = (first.kind(), second.kind()) {
+             if let Some(bound) = conic_difference(x, y, ar)? {
+@@ -1774,27 +1847,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
+         if let (Some(x), Some(y)) = (x, y) {
+             validate(x, ar)?;
+             validate(y, br)?;
+-            if x.degree() == y.degree()
+-                && x.knots() == y.knots()
+-                && x.cpts().iter().zip(y.cpts()).all(|(p, q)| p.w == q.w)
+-            {
+-                let mut upper = 0.0_f64;
+-                for (&p, &q) in x.cpts().iter().zip(y.cpts()) {
+-                    let p = homogeneous(p)?;
+-                    let q = homogeneous(q)?;
+-                    let delta = difference(
+-                        [at(&p, 0)?, at(&p, 1)?, at(&p, 2)?],
+-                        [at(&q, 0)?, at(&q, 1)?, at(&q, 2)?],
+-                    );
+-                    let w = at(&p, 3)?;
+-                    upper = upper.max(norm(delta.map(|d| {
+-                        if d == Ivl::from(0.0) {
+-                            d
+-                        } else {
+-                            d / w
+-                        }
+-                    }))?);
+-                }
++            if let Some(upper) = common_basis_bound(x, y)? {
+                 return Ok(upper);
+             }
+         }
+@@ -1824,7 +1877,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
+             )
+         })
+     {
+-        return centred(first, a, ar, second, b, br);
++        return centred(&Celled::of(first), a, ar, &Celled::of(second), b, br);
+     }
+     // Affine curves attain the maximum norm of their difference at an endpoint.
+     // Otherwise enclose every parameter cell, never only its sample stations.
+@@ -1871,7 +1924,6 @@ mod tests {
+     use super::*;
+     use crate::curve::crv_in_volume::CrvInVolume;
+     use crate::geom::transform::Transform;
+-    use crate::nurbs::b_spline_curve::BSplineCurve;
+     use crate::surface::volume::{Volume, VolumeKind};
+     use crate::{Kernel, Vec3};
+ 
+@@ -2003,6 +2055,68 @@ mod tests {
+         CPoint { x, y, z: 0.0, w }
+     }
+ 
++    /// The former trim loop is the oracle, including its handling of empty spans,
++    /// the first refusal and the precise bits of a successful upper bound.
++    fn compare_trim_spans(a: &Curve, b: &Curve, cuts: &[f64]) -> usize {
++        let old = || -> Result<f64> {
++            let mut upper = 0.0_f64;
++            for pair in cuts.windows(2) {
++                let &[lo, hi] = pair else { continue };
++                if lo < hi {
++                    upper = upper.max(curves(a, [lo, hi], b, [lo, hi])?);
++                }
++            }
++            Ok(upper)
++        };
++        let compare = |result: Result<f64>| result.map(f64::to_bits).map_err(|e| format!("{e:?}"));
++        let expected = compare(old());
++        let (CurveKind::BSpline(x), CurveKind::BSpline(y)) = (a.kind(), b.kind()) else {
++            panic!("expected two spline trims");
++        };
++        let before = whole_spline_reads();
++        let actual = compare(spline_span_gap(x, y, cuts));
++        let reads = whole_spline_reads() - before;
++        assert_eq!(actual, expected, "cuts {cuts:?}");
++        reads
++    }
++
++    #[test]
++    fn spline_span_gap_reuses_the_pair_and_preserves_every_span_bound() {
++        let trim = |dy: f64| {
++            spline(
++                (0..5)
++                    .map(|i| cp(f64::from(i), f64::from(i % 2) + dy, NOW))
++                    .collect(),
++                1,
++                vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
++            )
++        };
++        let a = trim(0.0);
++        let b = trim(0.125);
++        let c = wave(8, |i| 1.0 + 0.25 * (i % 3) as f64, &[2]);
++        let cuts = [0.0, 1.0, 1.0, 2.0, 2.5, 3.0, 4.0];
++        // Two validation passes. Only differing bases need two data copies.
++        assert_eq!(compare_trim_spans(&a, &a, &cuts), 2);
++        assert_eq!(compare_trim_spans(&a, &b, &cuts), 2);
++        assert_eq!(compare_trim_spans(&a, &c, &cuts), 4);
++        assert_eq!(compare_trim_spans(&a, &c, &[1.0, 1.0, 0.0]), 0);
++    }
++
++    #[test]
++    fn spline_span_gap_preserves_later_refusals_even_with_a_shared_basis() {
++        let a = wave(8, |_| NOW, &[]);
++        let b = wave(6, |_| NOW, &[]);
++        for cuts in [
++            &[0.0, 1.0, 6.0],
++            &[0.0, 1.0, f64::INFINITY],
++            &[-1.0, 0.0, 1.0],
++        ] {
++            compare_trim_spans(&a, &a, cuts);
++        }
++        // Only the second spline ends before the final cut.
++        compare_trim_spans(&a, &b, &[0.0, 1.0, 4.0]);
++    }
++
+     /// A curve far from the origin whose control points all lie within 1e-9 of (1, 1, 1)
+     /// (the healer's degenerate wire edge): its bound from that point is about 1e-9, not
+     /// the size of the span's plain interval evaluation, which widens with the points'
+diff --git a/solidcore/crates/solidcore-kernel/src/heal/tolerance_defects.rs b/solidcore/crates/solidcore-kernel/src/heal/tolerance_defects.rs
+index f1dc0a92b7612ee409eaf23f58a62fbd64d3daa7..6b19b4c61377534b463a79751fb58b688176fc33 100644
+--- a/solidcore/crates/solidcore-kernel/src/heal/tolerance_defects.rs
++++ b/solidcore/crates/solidcore-kernel/src/heal/tolerance_defects.rs
+@@ -3877,8 +3877,9 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) ->
+                                 && reparamed.natural_interval() == orig_ivl;
+                             if reparam_ok {
+                                 let uv_diff_res: Result<f64> = (|| {
+-                                    let orig_c = Curve::from(orig_trim.clone());
+-                                    let rep_c = Curve::from(reparamed.clone());
++                                    // Preserve the knot tuning of the two comparison copies.
++                                    let orig_c = orig_trim.clone();
++                                    let rep_c = reparamed.clone();
+                                     let mut cuts = vec![orig_t0, orig_t1];
+                                     for &u in orig_trim
+                                         .nurb_ref()?
+@@ -3892,22 +3893,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) ->
+                                     }
+                                     cuts.sort_by(f64::total_cmp);
+                                     cuts.dedup();
+-                                    let mut max_diff = 0.0_f64;
+-                                    for pair in cuts.windows(2) {
+-                                        let &[ta, tb] = pair else {
+-                                            continue;
+-                                        };
+-                                        if ta < tb {
+-                                            let d = bounds::curves(
+-                                                &orig_c,
+-                                                [ta, tb],
+-                                                &rep_c,
+-                                                [ta, tb],
+-                                            )?;
+-                                            max_diff = max_diff.max(d);
+-                                        }
+-                                    }
+-                                    Ok(max_diff)
++                                    bounds::spline_span_gap(&orig_c, &rep_c, &cuts)
+                                 })();
+                                 if let Ok(uv_diff) = uv_diff_res {
+                                     if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(
+diff --git a/solidcore/crates/solidcore-kernel/src/topology.rs b/solidcore/crates/solidcore-kernel/src/topology.rs
+index 0894b94692126c8096b132b83d312918b367840c..845d1f3edfafbd8d3a34e7c98b88804a5f812ade 100644
+--- a/solidcore/crates/solidcore-kernel/src/topology.rs
++++ b/solidcore/crates/solidcore-kernel/src/topology.rs
+@@ -163,6 +163,27 @@ impl<I, T> Default for Arena<I, T> {
+ }
+ 
+ impl<I: ArenaId, T> Arena<I, T> {
++    /// Copy each live record once, preserving the slots of removed records too. References
++    /// from other arenas use those slot numbers, even after a deletion.
++    fn try_copy_with(&self, mut copy: impl FnMut(&T) -> Result<T>) -> Result<Self> {
++        let mut items = Vec::new();
++        // The source already stores this many slots of the same type.
++        items
++            .try_reserve_exact(self.items.len())
++            .map_err(|_| SolidError::InvalidInput {
++                operation: "topology::Arena::try_copy_with",
++                reason: "arena cannot grow",
++            })?;
++        for slot in &self.items {
++            items.push(slot.as_ref().map(&mut copy).transpose()?);
++        }
++        Ok(Self {
++            items,
++            live: self.live,
++            _id: PhantomData,
++        })
++    }
++
+     /// Appends an item and returns its id.
+     ///
+     /// Fails with [`SolidError::InvalidInput`] if the arena already holds `u32::MAX`
+@@ -911,19 +932,34 @@ impl Brep {
+     /// clone: their curves) are shared copy-on-write instead of copied, so their curves
+     /// keep their owners until a write copies the arena.
+     fn copy(&self, share: bool) -> Self {
++        self.copy_with_geometry_arenas(
++            (*self.faces).clone(),
++            self.edges.copy(share),
++            self.edgeuses.copy(share),
++        )
++    }
++
++    /// All copies use the same topology and metadata. Only the three arenas containing
++    /// geometry differ between a normal copy and one standing for this B-rep.
++    fn copy_with_geometry_arenas(
++        &self,
++        faces: Arena<FaceId, Face>,
++        edges: Shared<Arena<EdgeId, Edge>>,
++        edgeuses: Shared<Arena<EdgeuseId, Edgeuse>>,
++    ) -> Self {
+         // a copy is another value: its fields take an origin of their own
+         let origin = Origin::new();
+         Self {
+             shells: Stamped::new((*self.shells).clone(), &origin),
+-            faces: Stamped::new((*self.faces).clone(), &origin),
++            faces: Stamped::new(faces, &origin),
+             loops: Stamped::new((*self.loops).clone(), &origin),
+-            edges: Stamped::new(self.edges.copy(share), &origin),
++            edges: Stamped::new(edges, &origin),
+             vertices: Stamped::new((*self.vertices).clone(), &origin),
+             regions: Stamped::new((*self.regions).clone(), &origin),
+             infinite_region: Stamped::new(*self.infinite_region, &origin),
+             faceuses: Stamped::new((*self.faceuses).clone(), &origin),
+             loopuses: Stamped::new((*self.loopuses).clone(), &origin),
+-            edgeuses: Stamped::new(self.edgeuses.copy(share), &origin),
++            edgeuses: Stamped::new(edgeuses, &origin),
+             vertexuses: Stamped::new((*self.vertexuses).clone(), &origin),
+             validate_only: Stamped::new(*self.validate_only, &origin),
+             tolerance: Stamped::new(*self.tolerance, &origin),
+@@ -1368,28 +1404,63 @@ impl Brep {
+     /// [`Brep::clone_standing_for_self`], keeping the face surfaces' definitions when
+     /// `keep_definitions` says so.
+     fn standing_copy(&self, keep_definitions: bool) -> Result<Self> {
+-        let mut copy = self.copy(false);
+-        for (id, edge) in self.edges.iter() {
+-            if let Some(curve) = edge.curve.as_ref() {
+-                copy.edge_mut(id)?.curve = Some(curve.clone_for_evaluation()?);
+-            }
+-        }
+-        for (id, face) in self.faces.iter() {
+-            if let Some(surface) = face.surface.as_ref() {
+-                let made = if keep_definitions {
+-                    surface.clone_for_evaluation_keeping_definition()?
+-                } else {
+-                    surface.clone_for_evaluation()?
+-                };
+-                copy.face_mut(id)?.surface = Some(made);
+-            }
+-        }
+-        for (id, edgeuse) in self.edgeuses.iter() {
+-            if let Some(curve) = edgeuse.uv_trim_curve.as_ref() {
+-                copy.edgeuse_mut(id)?.uv_trim_curve = Some(curve.clone_for_evaluation()?);
++        // A normal arena clone would copy each curve and surface with its owner cleared,
++        // only to discard it for the evaluation copy. Build the private arenas directly,
++        // in the same order as the fallible geometry copies.
++        let edges = self.edges.try_copy_with(|edge| {
++            Ok(Edge {
++                vertices: edge.vertices,
++                edgeuses: edge.edgeuses.clone(),
++                interval: edge.interval,
++                tolerance: edge.tolerance,
++                curve: edge
++                    .curve
++                    .as_ref()
++                    .map(Curve::clone_for_evaluation)
++                    .transpose()?,
++            })
++        })?;
++        let copy_surface = |surface: &Surface| {
++            if keep_definitions {
++                surface.clone_for_evaluation_keeping_definition()
++            } else {
++                surface.clone_for_evaluation()
+             }
+-        }
+-        Ok(copy)
++        };
++        let faces = self.faces.try_copy_with(|face| {
++            Ok(Face {
++                shell: face.shell,
++                loops: face.loops.clone(),
++                surface: face.surface.as_ref().map(copy_surface).transpose()?,
++                faceuse: face.faceuse,
++                uv_domain: face.uv_domain,
++                rectangular_trim: face.rectangular_trim,
++                tolerance: face.tolerance,
++            })
++        })?;
++        let edgeuses = self.edgeuses.try_copy_with(|eu| {
++            Ok(Edgeuse {
++                edge: eu.edge,
++                owner: eu.owner,
++                ccw: eu.ccw,
++                cw: eu.cw,
++                vertexuse: eu.vertexuse,
++                orientation: eu.orientation,
++                uv_trim_curve: eu
++                    .uv_trim_curve
++                    .as_ref()
++                    .map(Curve::clone_for_evaluation)
++                    .transpose()?,
++                max_edge_face_gap: eu.max_edge_face_gap,
++                edge_ccw_edge_gap: eu.edge_ccw_edge_gap,
++                drop_curve_fail: eu.drop_curve_fail.clone(),
++            })
++        })?;
++        Ok(self.copy_with_geometry_arenas(
++            faces,
++            Shared(Arc::new(edges)),
++            Shared(Arc::new(edgeuses)),
++        ))
+     }
+ 
+     /// A [`Brep::clone_standing_for_self`] to be edited as a trial of an operation on this
+@@ -2702,6 +2773,147 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn an_arena_copy_visits_live_slots_once_and_keeps_their_ids() {
++        // No Clone implementation: the callback is the only way to copy a record.
++        struct Record(u8);
++        let mut source = Arena::<EdgeId, Record>::default();
++        let first = source.insert(Record(1)).unwrap();
++        let removed = source.insert(Record(2)).unwrap();
++        let last = source.insert(Record(3)).unwrap();
++        source.remove(removed).unwrap();
++        let mut seen = Vec::new();
++        let mut copy = source
++            .try_copy_with(|r| {
++                seen.push(r.0);
++                Ok(Record(r.0))
++            })
++            .unwrap();
++        assert_eq!(seen, [1, 3]);
++        assert_eq!(copy.len(), 2);
++        assert_eq!(copy.ids().collect::<Vec<_>>(), [first, last]);
++        assert!(copy.get(removed).is_none());
++        assert_eq!(copy.insert(Record(4)).unwrap().index(), 3);
++        assert_eq!(source.slot_count(), 3);
++    }
++
++    #[test]
++    fn standing_copies_keep_full_check_reports_and_isolate_writes() {
++        use crate::geom::attribute::{Attribute, Behavior};
++        use brep::validation::{check_brep_full, CheckLevel, ValidityScope};
++
++        let mut k = crate::kernel::Kernel::default();
++        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1.0, 2.0, 3.0)
++            .unwrap();
++        brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
++        let f = b.face_list()[0];
++        let e = b.edge_list()[0];
++        let eu = b
++            .edgeuses()
++            .iter()
++            .find(|(_, u)| u.uv_trim_curve.is_some())
++            .unwrap()
++            .0;
++        let face = EntityRef::Face(f);
++        b.add_attribute(face, Attribute::long(10_041, 1, Behavior::Copy))
++            .unwrap();
++        let full = |body: &mut Brep| {
++            let mut k = crate::kernel::Kernel::default();
++            check_brep_full(&mut k, body, CheckLevel::Level2, ValidityScope::Body).unwrap()
++        };
++        for bad_owner in [false, true] {
++            if bad_owner {
++                // Test 61 must still identify the edge when its owner is missing.
++                let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
++                let _ = curve.set_owner(None, None);
++            }
++            let stamps = b.write_stamps();
++            let expected = full(&mut b.snapshot().unwrap().0);
++            assert_eq!(expected.is_valid(), !bad_owner, "{expected:?}");
++            if bad_owner {
++                assert!(expected
++                    .lines()
++                    .iter()
++                    .any(|line| line.contains("Test #61")));
++            }
++            for keep in [false, true] {
++                let mut copy = b.standing_copy(keep).unwrap();
++                assert_ne!(copy.write_stamps(), stamps);
++                assert_eq!(copy.entity_attributes(face), b.entity_attributes(face));
++                assert_eq!(copy.geometry_owner_keys(), b.geometry_owner_keys());
++                for (id, original) in b.edges().iter() {
++                    let edge = copy.edge(id).unwrap();
++                    assert_eq!(edge.tolerance.to_bits(), original.tolerance.to_bits());
++                    assert_eq!(edge.interval, original.interval);
++                    assert_eq!(edge.edgeuses, original.edgeuses);
++                }
++                for (id, original) in b.faces().iter() {
++                    let face = copy.face(id).unwrap();
++                    assert_eq!(face.tolerance.to_bits(), original.tolerance.to_bits());
++                    assert_eq!(face.uv_domain, original.uv_domain);
++                    assert_eq!(face.loops, original.loops);
++                }
++                let surface = b.face(f).unwrap().surface.as_ref().unwrap();
++                assert!(copy
++                    .face(f)
++                    .unwrap()
++                    .surface
++                    .as_ref()
++                    .unwrap()
++                    .shares_cache_slot_with(surface));
++                let trim = |body: &Brep| {
++                    body.edgeuse(eu)
++                        .unwrap()
++                        .uv_trim_curve
++                        .as_ref()
++                        .unwrap()
++                        .owner()
++                };
++                assert_eq!(trim(&copy), trim(&b));
++                let checked = full(&mut copy);
++                assert_eq!(format!("{checked:?}"), format!("{expected:?}"));
++
++                copy.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
++                copy.edge_mut(e).unwrap().curve = None;
++                copy.face_mut(f).unwrap().surface = None;
++                assert!(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
++                assert!(b.edge(e).unwrap().curve.is_some());
++                assert!(b.face(f).unwrap().surface.is_some());
++                assert_eq!(b.write_stamps(), stamps);
++            }
++        }
++    }
++
++    #[test]
++    fn standing_copy_keeps_the_surface_definition_only_when_requested() {
++        use crate::surface::plane::Plane;
++        use crate::surface::procedural_blend::corner::{CornerDefinition, EndDefinition};
++        let mut b = Brep::new();
++        let shell = b.add_shell().unwrap();
++        let f = b.add_face(shell).unwrap();
++        let plane = || Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
++        let mut surface = plane();
++        surface.set_corner_definition(CornerDefinition::End(EndDefinition {
++            support: Box::new(plane()),
++            boundary: Vec::new(),
++        }));
++        b.face_mut(f).unwrap().surface = Some(surface);
++        let defined = |body: &Brep| {
++            body.face(f)
++                .unwrap()
++                .surface
++                .as_ref()
++                .unwrap()
++                .procedural_definition()
++                .is_some()
++        };
++        assert!(!defined(&b.clone_standing_for_self().unwrap()));
++        assert!(defined(
++            &b.clone_standing_for_self_keeping_definitions().unwrap()
++        ));
++        assert!(defined(&b));
++    }
++
+     #[test]
+     fn build_single_triangle_face() {
+         let mut b = Brep::new();
+diff --git a/solidcore/crates/solidcore-ops/src/cancel.rs b/solidcore/crates/solidcore-ops/src/cancel.rs
+index 762d092aa501a8c57bc8a26ed1a03249d15cb1f2..f48d38ab8fdba1cdd6fd34ed8f6b1bfb6fb00ae1 100644
+--- a/solidcore/crates/solidcore-ops/src/cancel.rs
++++ b/solidcore/crates/solidcore-ops/src/cancel.rs
+@@ -22,8 +22,13 @@ use std::cell::RefCell;
+ 
+ pub use solidcore::kernel::CancelToken;
+ 
++struct Scope {
++    token: CancelToken,
++    plain: bool,
++}
++
+ thread_local! {
+-    static CURRENT: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
++    static CURRENT: RefCell<Option<Scope>> = const { RefCell::new(None) };
+ }
+ 
+ /// Runs `f` with `token` over the ops calls it makes on this thread. Within another token
+@@ -33,26 +38,62 @@ pub fn within<R>(token: &CancelToken, f: impl FnOnce() -> R) -> R {
+         Some(over) => token.either(&over),
+         None => token.clone(),
+     };
+-    scoped(Some(next), f)
++    scoped(
++        Some(Scope {
++            token: next,
++            plain: false,
++        }),
++        f,
++    )
++}
++
++/// Like [`within`] for an application that supplies its own single token, made by
++/// [`CancelToken::new`] or [`CancelToken::after_polls`]. This permits independent
++/// read-only calls to run ahead only under a plain, uncounted stop flag. Use [`within`]
++/// for a token that could have been joined with [`CancelToken::either`]: its public
++/// poll count describes only the first token. Nested scopes remain conservative.
++pub fn within_plain_token<R>(token: &CancelToken, f: impl FnOnce() -> R) -> R {
++    if token.polls().is_some() || current().is_some() {
++        return within(token, f);
++    }
++    scoped(
++        Some(Scope {
++            token: token.clone(),
++            plain: true,
++        }),
++        f,
++    )
++}
++
++pub(crate) fn permits_prefetch() -> bool {
++    CURRENT.with(|c| {
++        c.borrow()
++            .as_ref()
++            .is_none_or(|scope| scope.plain && !scope.token.is_explicitly_cancelled())
++    })
+ }
+ 
+ /// The token over this thread's ops calls, to hand to the threads its work starts.
+ #[must_use]
+ pub fn current() -> Option<CancelToken> {
+-    CURRENT.with(|c| c.borrow().clone())
++    CURRENT.with(|c| c.borrow().as_ref().map(|scope| scope.token.clone()))
+ }
+ 
+ /// Whether the token over this thread's ops calls is cancelled (`false` with none).
+ #[must_use]
+ pub fn is_cancelled() -> bool {
+-    CURRENT.with(|c| c.borrow().as_ref().is_some_and(CancelToken::is_cancelled))
++    CURRENT.with(|c| {
++        c.borrow()
++            .as_ref()
++            .is_some_and(|scope| scope.token.is_cancelled())
++    })
+ }
+ 
+ /// Runs `f` with exactly `token` over this thread's ops calls (`None`: none), putting back the
+ /// one before after it, also on a panic.
+-fn scoped<R>(token: Option<CancelToken>, f: impl FnOnce() -> R) -> R {
++fn scoped<R>(token: Option<Scope>, f: impl FnOnce() -> R) -> R {
+     /// The token before, put back on drop.
+-    struct Restore(Option<CancelToken>);
++    struct Restore(Option<Scope>);
+     impl Drop for Restore {
+         fn drop(&mut self) {
+             let previous = self.0.take();
+@@ -67,6 +108,28 @@ fn scoped<R>(token: Option<CancelToken>, f: impl FnOnce() -> R) -> R {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn prefetch_never_crosses_an_unknown_or_counted_scope() {
++        let plain = CancelToken::new();
++        let counted = CancelToken::after_polls(50);
++        assert!(permits_prefetch());
++        within_plain_token(&plain, || {
++            assert!(permits_prefetch());
++            within(&plain, || assert!(!permits_prefetch()));
++            assert!(permits_prefetch());
++            plain.cancel();
++            assert!(!permits_prefetch());
++        });
++        plain.reset();
++        within_plain_token(&counted, || assert!(!permits_prefetch()));
++        within(&plain.either(&counted), || {
++            assert!(!permits_prefetch());
++            within_plain_token(&plain, || assert!(!permits_prefetch()));
++        });
++        assert_eq!(counted.polls(), Some(0));
++        assert!(permits_prefetch());
++    }
++
+     #[test]
+     fn scopes_nest_and_end() {
+         assert!(current().is_none() && !is_cancelled());
+diff --git a/solidcore/crates/solidcore-ops/src/curve_gap.rs b/solidcore/crates/solidcore-ops/src/curve_gap.rs
+index cc7cbebf6a9d8ad42a81581f4603507ee3b7aa0b..3d292e396da0c2c538045e83a2f0a93fbc0991c8 100644
+--- a/solidcore/crates/solidcore-ops/src/curve_gap.rs
++++ b/solidcore/crates/solidcore-ops/src/curve_gap.rs
+@@ -108,7 +108,35 @@ impl GapCurve {
+ /// parameters as the kernel's plane takes them.
+ pub struct GapFace(FaceSurface);
+ 
++const GAP_CALL: &str = "curve_gap::GapFace::same_parameter_gap";
++
++/// One independent request for [`GapFace::same_parameter_gap`].
++pub struct GapQuery<'a> {
++    /// The edge's curve, in the parameterisation of `interval`.
++    pub curve: &'a Record,
++    /// The increasing interval on the edge.
++    pub interval: [f64; 2],
++    /// The matching trim on the face.
++    pub pcurve: &'a Curve2,
++    /// Resolution of the bound.
++    pub floor: f64,
++    /// The two cutoffs `[enough, over]`.
++    pub limits: [f64; 2],
++}
++
+ impl GapFace {
++    /// Try the same gap proofs in parallel, returning their answers in input order.
++    /// [`None`] requests the ordinary serial calls, including on an error or cancellation.
++    /// The caller must use this only for independent inputs and check for cancellation
++    /// before consuming each answer. The face and both curves are borrowed throughout.
++    #[must_use]
++    pub fn try_same_parameter_gaps(&self, items: Vec<GapQuery<'_>>) -> Option<Vec<Option<f64>>> {
++        // Part import can already be parallel. Bound the extra workers for one face.
++        crate::session::prefetch_calls(GAP_CALL, items, 6, |q| {
++            self.same_parameter_gap(q.curve, q.interval, q.pcurve, q.floor, q.limits)
++        })
++    }
++
+     /// `surface` with no NURBS form, over `domain` (the face's parameter box in `surface`'s
+     /// parameters), as the record's face evaluates; `None` where the kernel does not take the
+     /// record's pcurves as the face's trims (an analytic label, whose trims it builds from the
+@@ -188,7 +216,7 @@ impl GapFace {
+         }
+         let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+         let trim = solidcore_convert::curve2(pcurve);
+-        run("curve_gap::GapFace::same_parameter_gap", |k| {
++        run(GAP_CALL, |k| {
+             let edge = match from_parameters(k, &record, interval) {
+                 Ok(edge) => edge,
+                 Err(SolidError::InvalidInput { .. }) => return Ok(None),
+diff --git a/solidcore/crates/solidcore-ops/src/pcurve.rs b/solidcore/crates/solidcore-ops/src/pcurve.rs
+index 06a2baed157f5ed6272fd37f26de6e03e98fbe7c..1d65c332ea45dab2d58f00a6f4e5830b9bb1f675 100644
+--- a/solidcore/crates/solidcore-ops/src/pcurve.rs
++++ b/solidcore/crates/solidcore-ops/src/pcurve.rs
+@@ -13,7 +13,7 @@ use solidcore_record::brep::{
+     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
+ };
+ 
+-pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
++pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, FacePcurves, SURFACE_GAP_MARGIN};
+ 
+ type Result<T> = std::result::Result<T, Error>;
+ 
+@@ -346,14 +346,37 @@ pub fn pcurves_within(
+ ) -> Result<Vec<Vec<Curve2>>> {
+     let face = Converted::new(surface, loops)?;
+     let out = k::pcurves_within(&face.surface, &face.loops(), tolerance, domain)?;
+-    Ok(out
+-        .into_iter()
++    Ok(record_closed(out))
++}
++
++fn record_closed(out: Vec<Vec<solidcore::eval::Curve2>>) -> Vec<Vec<Curve2>> {
++    out.into_iter()
+         .map(|l| {
+             l.into_iter()
+                 .map(solidcore_convert::record_curve2)
+                 .collect()
+         })
+-        .collect())
++        .collect()
++}
++
++/// Close a complete face in the kernel's first pass. If a use has no closed form,
++/// return all loops as [`exact_pcurves`] would, before moving any use by a period.
++///
++/// # Errors
++/// As [`exact_pcurves`], plus any error closing a complete face.
++pub fn pcurves_if_complete(
++    surface: &Surface,
++    loops: &[Vec<EdgeUse<'_>>],
++    tolerance: f64,
++    domain: Option<[[f64; 2]; 2]>,
++) -> Result<FacePcurves<Curve2>> {
++    let face = Converted::new(surface, loops)?;
++    Ok(
++        match k::pcurves_if_complete(&face.surface, &face.loops(), tolerance, domain)? {
++            FacePcurves::Closed(out) => FacePcurves::Closed(record_closed(out)),
++            FacePcurves::Open(out) => FacePcurves::Open(record_open(out)),
++        },
++    )
+ }
+ 
+ /// For each loop of a face on `surface`, each use's pcurve where it has a closed form (or is
+@@ -369,14 +392,17 @@ pub fn exact_pcurves(
+ ) -> Result<Vec<Vec<Option<Curve2>>>> {
+     let face = Converted::new(surface, loops)?;
+     let out = k::exact_pcurves(&face.surface, &face.loops(), tolerance, domain)?;
+-    Ok(out
+-        .into_iter()
++    Ok(record_open(out))
++}
++
++fn record_open(out: Vec<Vec<Option<solidcore::eval::Curve2>>>) -> Vec<Vec<Option<Curve2>>> {
++    out.into_iter()
+         .map(|l| {
+             l.into_iter()
+                 .map(|c| c.map(solidcore_convert::record_curve2))
+                 .collect()
+         })
+-        .collect())
++        .collect()
+ }
+ 
+ /// The proved gaps (mm) of a face's edge uses where the face is the whole polynomial spline patch
+@@ -463,7 +489,12 @@ pub fn loop_is_clockwise(pcurves: &[(&Curve2, bool)]) -> crate::Result<Option<bo
+ /// ([`solidcore::eval::pcurve::eval`]).
+ #[must_use]
+ pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
+-    k::eval(&solidcore_convert::curve2(c), t)
++    match c {
++        Curve2::Spline { knots, points } => k::eval_spline(knots, points, t),
++        Curve2::RationalSpline { knots, homogeneous } => {
++            k::eval_rational_spline(knots, homogeneous, t)
++        }
++    }
+ }
+ 
+ /// A record edge curve prepared for repeated point queries. Supports lines and
+diff --git a/solidcore/crates/solidcore-ops/src/session.rs b/solidcore/crates/solidcore-ops/src/session.rs
+index 41aaab7141f3b649356d91473481f228349d6aab..8688673065326b8f3c9281ab333c936ee8815866 100644
+--- a/solidcore/crates/solidcore-ops/src/session.rs
++++ b/solidcore/crates/solidcore-ops/src/session.rs
+@@ -43,15 +43,15 @@
+ 
+ use std::cell::Cell;
+ use std::num::NonZeroUsize;
+-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
++use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+ 
++use solidcore::EntityRef;
+ use solidcore::blend::fillet_section::definition::StationMemo;
+ use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
++use solidcore::topology::BrepEdit;
+ use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
+ use solidcore::topology::proto_topology::p1::CopyBrepMap;
+-use solidcore::topology::BrepEdit;
+-use solidcore::EntityRef;
+ use solidcore::{Brep, SolidError};
+ 
+ use crate::body::Body;
+@@ -294,6 +294,113 @@ fn most_idle() -> usize {
+ /// The first of `work`'s, in the items' order; [`Error::Internal`] for an item whose work
+ /// panicked.
+ pub(crate) fn map_parallel<T, R, F>(items: Vec<T>, work: F) -> Result<Vec<R>>
++where
++    T: Send,
++    R: Send,
++    F: Fn(T) -> Result<R> + Sync,
++{
++    map_parallel_limited(items, usize::MAX, work)
++}
++
++/// Try independent, read-only calls ahead of their use. A caller that observes work,
++/// profiles or failures needs the original sequence, including where that sequence stops.
++/// If any call fails, discard every speculative answer and restore the caller's diagnostics.
++/// The caller will then make its calls in order and handle any errors at their usual sites.
++pub(crate) fn prefetch_calls<T, R, F>(
++    call: &'static str,
++    items: Vec<T>,
++    limit: usize,
++    work: F,
++) -> Option<Vec<R>>
++where
++    T: Send,
++    R: Send,
++    F: Fn(T) -> Result<R> + Sync,
++{
++    if cfg!(target_arch = "wasm32")
++        || items.len().min(most_idle()).min(limit) < 2
++        || in_call()
++        || IN_HOOK.with(Cell::get)
++        || crate::fuel::limit(call).is_some()
++        || !crate::cancel::permits_prefetch()
++        || HOOK
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .is_some()
++    {
++        return None;
++    }
++    #[cfg(feature = "profile")]
++    if PROFILES.with(|p| p.borrow().is_some()) {
++        return None;
++    }
++    #[cfg(test)]
++    if COUNTED.with(Cell::get).is_some() {
++        return None;
++    }
++    static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++    let request = items.len().min(limit).saturating_sub(1);
++    let slots = GapSlots::take(&USED, (most_idle() / 2).min(16), request)?;
++    let before = failed_so_far();
++    let answers = map_parallel_limited(items, slots.count + 1, work).ok();
++    failure_back(before);
++    answers
++}
++
++// Several independent parts may be converting at once. A face can borrow
++// worker slots but must never wait for them while holding a conversion slot.
++struct GapSlots<'a> {
++    used: &'a std::sync::atomic::AtomicUsize,
++    count: usize,
++}
++
++impl<'a> GapSlots<'a> {
++    fn take(
++        used: &'a std::sync::atomic::AtomicUsize,
++        budget: usize,
++        requested: usize,
++    ) -> Option<Self> {
++        use std::sync::atomic::Ordering::Relaxed;
++        let reserve = |n: usize| requested.min(budget.saturating_sub(n));
++        let old = used
++            .fetch_update(Relaxed, Relaxed, |n| {
++                let count = reserve(n);
++                (count != 0).then_some(n + count)
++            })
++            .ok()?;
++        Some(Self {
++            used,
++            count: reserve(old),
++        })
++    }
++}
++
++impl Drop for GapSlots<'_> {
++    fn drop(&mut self) {
++        self.used
++            .fetch_sub(self.count, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn gap_prefetch_shares_a_bounded_budget_and_returns_unused_slots() {
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    let used = AtomicUsize::new(0);
++    assert!(GapSlots::take(&used, 0, 1).is_none());
++    let first = GapSlots::take(&used, 6, 5);
++    assert_eq!(used.load(Relaxed), 5);
++    {
++        let second = GapSlots::take(&used, 6, 5);
++        assert_eq!(second.as_ref().map(|s| s.count), Some(1));
++        assert!(GapSlots::take(&used, 6, 1).is_none());
++    }
++    assert_eq!(used.load(Relaxed), 5);
++    drop(first);
++    assert_eq!(used.load(Relaxed), 0);
++}
++
++fn map_parallel_limited<T, R, F>(items: Vec<T>, limit: usize, work: F) -> Result<Vec<R>>
+ where
+     T: Send,
+     R: Send,
+@@ -301,7 +408,7 @@ where
+ {
+     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+     let n = items.len();
+-    let workers = n.min(most_idle());
++    let workers = n.min(most_idle()).min(limit);
+     #[cfg(feature = "profile")]
+     let force_serial = PROFILES.with(|p| p.borrow().is_some());
+     #[cfg(not(feature = "profile"))]
+@@ -356,7 +463,15 @@ where
+     std::thread::scope(|scope| {
+         for _ in 1..workers {
+             // a thread the system refuses leaves its share to the others and this one
+-            let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
++            let worker = std::thread::Builder::new();
++            // Use the recommended kernel stack for recursive gap proofs. Keep the
++            // default stack for the existing, uncapped map_parallel callers.
++            let worker = if limit == usize::MAX {
++                worker
++            } else {
++                worker.stack_size(8 << 20)
++            };
++            let _ = worker.spawn_scoped(scope, as_caller);
+         }
+         // this thread already runs under its own fixes, fuel and stop token: it takes its share
+         // as it is (joining its token again would count each poll of a counted token twice)
+diff --git a/solidcore/crates/solidcore-record/src/step/p21.rs b/solidcore/crates/solidcore-record/src/step/p21.rs
+index c856ef057da93e53b0fc76edb5339e78434d667c..d6f546f22b4cc36c43bc613ff1badab98edfb7b8 100644
+--- a/solidcore/crates/solidcore-record/src/step/p21.rs
++++ b/solidcore/crates/solidcore-record/src/step/p21.rs
+@@ -577,7 +577,9 @@ impl Lexer<'_> {
+     }
+     fn number(&mut self) -> Result<Param, Error> {
+         let st = self.i;
++        let mut real = false;
+         while let Some(c) = self.peek() {
++            real |= matches!(c, b'.' | b'E' | b'e');
+             if c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'E' | b'e') {
+                 self.i += 1;
+             } else {
+@@ -585,13 +587,7 @@ impl Lexer<'_> {
+             }
+         }
+         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
+-        // Part 21 numbers start with a digit after the sign; a lone `.` or `+.` (or `-.E3`)
+-        // would otherwise become 0.0 through the `1.` fix-up below.
+-        let mantissa = t.split(['E', 'e']).next().unwrap_or("");
+-        if !mantissa.bytes().any(|c| c.is_ascii_digit()) {
+-            return self.fail(&format!("bad number `{t}`"));
+-        }
+-        if !t.contains(['.', 'E', 'e']) {
++        if !real {
+             return match t.parse::<i64>() {
+                 Ok(i) => Ok(Param::Int(i)),
+                 // An integer is a count or an index: one beyond i64 is refused, not rounded
+@@ -607,14 +603,9 @@ impl Lexer<'_> {
+                 Err(_) => self.fail(&format!("bad number `{t}`")),
+             };
+         }
+-        // STEP allows `1.` and `1.E-3`.
+-        let fixed = t.replace(".E", ".0E").replace(".e", ".0e");
+-        let fixed = if fixed.ends_with('.') {
+-            format!("{fixed}0")
+-        } else {
+-            fixed
+-        };
+-        match fixed.parse::<f64>() {
++        // Rust accepts the Part 21 forms 1. and 1.E-3 directly. Keep integers on the
++        // checked i64 path above, including the overflow diagnostic.
++        match t.parse::<f64>() {
+             Ok(x) => Ok(Param::Real(x)),
+             Err(_) => self.fail(&format!("bad number `{t}`")),
+         }
+@@ -837,6 +828,10 @@ const SHORT_NAMES: [(&str, &str); 36] = [
+ 
+ /// An entity name as its long form where it is one of [`SHORT_NAMES`].
+ fn long_name(name: String) -> String {
++    // Full names dominate CAD exports. Only the short forms in the table need a lookup.
++    if !(4..=6).contains(&name.len()) {
++        return name;
++    }
+     match SHORT_NAMES.iter().find(|(short, _)| *short == name) {
+         Some((_, long)) => (*long).to_string(),
+         None => name,
+@@ -1443,8 +1438,29 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
+         assert!(e.contains(&format!("line {}", n + 3)), "{e}");
+     }
+ 
++    #[test]
++    fn step_reals_keep_signed_zero_and_integers_keep_their_range() {
++        let ex = parse(&data("#1=A(1.,1.E-3,+2.e2,-0.,1E+2,17);")).unwrap();
++        let p = ex.get(1).unwrap().params();
++        assert_eq!(p.first(), Some(&Param::Real(1.0)));
++        assert_eq!(p.get(1), Some(&Param::Real(0.001)));
++        assert_eq!(p.get(2), Some(&Param::Real(200.0)));
++        assert_eq!(
++            p.get(3).and_then(Param::as_f64).unwrap().to_bits(),
++            (-0.0f64).to_bits()
++        );
++        assert_eq!(p.get(4), Some(&Param::Real(100.0)));
++        assert_eq!(p.get(5), Some(&Param::Int(17)));
++        for broken in ["+.", "-.E3", "1.e", "1E+-2", "9223372036854775808"] {
++            assert!(parse(&data(&format!("#1=A({broken});"))).is_err());
++        }
++    }
++
+     #[test]
+     fn short_entity_names_read_as_their_long_names() {
++        for (short, long) in SHORT_NAMES {
++            assert_eq!(long_name(short.to_string()), long);
++        }
+         let ex = parse(&data(
+             "#1=CRTPNT('',(0.,1.,2.));#2=PLYLP('',(#1));#3=SOME_SHRT('');#4=VRTPNT('',#1);#5=FCBND('',#2,.T.);",
+         ))
+diff --git a/solidcore/crates/solidcore-step/src/assembly.rs b/solidcore/crates/solidcore-step/src/assembly.rs
+index 9c95c10775b03f6f3bd64d795fc294df87e5e4cf..675d40564dcab0fca314ce9b51a94ee81d0252d2 100644
+--- a/solidcore/crates/solidcore-step/src/assembly.rs
++++ b/solidcore/crates/solidcore-step/src/assembly.rs
+@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::f64::consts::{FRAC_PI_2, TAU};
+ 
+ use crate::kernel::{CurveEval, SurfaceEval};
+-use solidcore_ops::curve_gap::GapFace;
++use solidcore_ops::curve_gap::{GapFace, GapQuery};
+ use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
+ use solidcore_record::Vec3;
+ use solidcore_record::brep::{
+@@ -281,6 +281,16 @@ pub(crate) struct EdgeB {
+ }
+ 
+ impl EdgeB {
++    /// Both serial and speculative proofs use the same curve, interval and cutoffs.
++    fn gap_query<'a>(&'a self, pcurve: &'a Curve2, most: f64) -> GapQuery<'a> {
++        let (curve, interval) = match &self.form {
++            Some((c, i)) => (c, *i),
++            None => (&self.curve, self.interval),
++        };
++        let held = self.tolerance.min(self.pcurve_tolerance);
++        GapQuery { curve, interval, pcurve, floor: GAP_PROOF_FLOOR * held, limits: [0.5 * held, most / PROVED_GAP_FACTOR] }
++    }
++
+     /// A full circle whose seam is just off the face's quarter grid can have a clipped
+     /// fifth span that the spline check sees as a pole. Put the seam on the grid before
+     /// making the pcurves. The circle, its winding and its sole vertex stay the same.
+@@ -1111,6 +1121,61 @@ impl<'t> Assembly<'t> {
+         Ok(())
+     }
+ 
++    /// Try a batch only for spline faces with several nontrivial spline edges. A use
++    /// repeated anywhere on this face may read a tolerance raised by an earlier use:
++    /// keep that whole face serial. Vertex tolerances and the set of noted edges are
++    /// read or changed only when applying the answers, in the original order.
++    fn edge_gap_queries<'a>(
++        &'a self,
++        surface: &BSurface,
++        edge_loops: &[Vec<(u32, bool)>],
++        pcs: &'a [Vec<Curve2>],
++        most: f64,
++    ) -> Option<Vec<GapQuery<'a>>> {
++        if cfg!(target_arch = "wasm32")
++            || !matches!(surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. })
++            || edge_loops.len() != pcs.len()
++        {
++            return None;
++        }
++        let count = edge_loops.iter().try_fold(0usize, |n, l| n.checked_add(l.len()))?;
++        if !(2..=256).contains(&count) {
++            return None;
++        }
++        let mut heavy = 0;
++        for &(e, _) in edge_loops.iter().flatten() {
++            let edge = self.edges.get(e as usize)?;
++            let large = match edge.form.as_ref().map_or(&edge.curve, |(c, _)| c) {
++                BCurve::Spline { points, .. } => points.len() >= 8,
++                BCurve::RationalSpline { homogeneous, .. } => homogeneous.len() >= 8,
++                _ => false,
++            };
++            if large {
++                heavy += 1;
++                if heavy == 2 {
++                    break;
++                }
++            }
++        }
++        if heavy < 2 {
++            return None;
++        }
++        let mut seen = HashSet::with_capacity(count);
++        let mut queries = Vec::with_capacity(count);
++        for (l, pc) in edge_loops.iter().zip(pcs) {
++            if l.len() != pc.len() {
++                return None;
++            }
++            for (&(e, _), c) in l.iter().zip(pc) {
++                if !seen.insert(e) {
++                    return None;
++                }
++                queries.push(self.edges.get(e as usize)?.gap_query(c, most));
++            }
++        }
++        Some(queries)
++    }
++
+     /// An edge's curve as the file has it may lie off a face's surface by more than the file's
+     /// uncertainty states (an intersection curve written looser than its context). Each use's
+     /// gap, between its pcurve on the surface and its edge's curve at each parameter of the edge,
+@@ -1145,13 +1210,12 @@ impl<'t> Assembly<'t> {
+             Some(Err(_)) | None => None,
+         };
+         let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * self.tol);
++        let mut prepared =
++            proving.as_ref().and_then(|f| f.try_same_parameter_gaps(self.edge_gap_queries(surface, edge_loops, pcs, most)?)).into_iter().flatten();
+         for (l, pc) in edge_loops.iter().zip(pcs) {
+             for (&(e, _), c) in l.iter().zip(pc) {
+                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+-                let (curve, [t0, t1]) = match &edge.form {
+-                    Some((c, i)) => (c, *i),
+-                    None => (&edge.curve, edge.interval),
+-                };
++                let GapQuery { curve, interval: [t0, t1], floor, limits, .. } = edge.gap_query(c, most);
+                 let tolerance = edge.tolerance;
+                 // A bound within half of what the edge already holds (its tolerance and its
+                 // pcurve allowance) raises neither, whatever its value; one that would take the
+@@ -1160,10 +1224,11 @@ impl<'t> Assembly<'t> {
+                 // records) is measured as one it does not enclose. The cutoff is checked again on
+                 // the bound: a line's adds its segment's slack after the kernel's cutoff, so it
+                 // may come back just past it, and is measured then, as a gap past it is.
+-                let held = tolerance.min(edge.pcurve_tolerance);
+-                let asked = proving
+-                    .as_ref()
+-                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, most / PROVED_GAP_FACTOR]));
++                let asked = match prepared.next() {
++                    Some(_) if solidcore_ops::cancel::is_cancelled() => Some(Err(solidcore_ops::Error::Cancelled)),
++                    Some(bound) => Some(Ok(bound)),
++                    None => proving.as_ref().map(|f| f.same_parameter_gap(curve, [t0, t1], c, floor, limits)),
++                };
+                 let proved = match asked {
+                     Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= most => Some(bound),
+                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+@@ -2430,86 +2495,102 @@ impl<'t> Assembly<'t> {
+         };
+         // Closed forms where the geometry has them; the kernel makes the rest (`trims`).
+         let fit = self.pcurve_tolerance();
+-        let mut exact = pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?;
+-        // The producer's pcurve of each use with no closed form, where it gives one.
+-        let mut took_given = false;
+-        for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
+-            for ((pc, g), &(e, _)) in l.iter_mut().zip(g).zip(es) {
+-                // A use of an edge on a NURBS form runs in the form's parameter, not the curve's.
+-                let on_form = self.edges.get(e as usize).is_none_or(|x| x.form.is_some());
+-                if pc.is_none()
+-                    && !on_form
+-                    && let Some(c) = g
+-                {
+-                    *pc = Some(c.clone());
+-                    took_given = true;
+-                }
++        // Complete faces can be closed on the same surface, uses and tolerances in one pass.
++        // A wound face still needs its unclosed uses: it selects turns even for an exact curve.
++        let first = {
++            let uses = uses_of(&self.edges, &edge_loops, None)?;
++            if wound {
++                pcurve::exact_pcurves(&surface, &uses, fit, box_on_form).map(pcurve::FacePcurves::Open)
++            } else {
++                pcurve::pcurves_if_complete(&surface, &uses, fit, box_on_form)
+             }
+         }
+-        // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
+-        // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
+-        // closed form on it, and the kernel's trims are made for an edge off their surface. Its
+-        // closed form is taken on the face's form not cut short (the same quarter grid, so the
+-        // same parameters), and put on the range below as the others are ([`onto_form`]).
+-        let mut uncut_forms = false;
+-        if !wound
+-            && exact.iter().flatten().any(Option::is_none)
+-            && let (Some(e), Some(_)) = (extent, &form)
+-            && let Some((uncut, d)) = crate::kernel::form::surface_within(&label, e, 0.0)
+-        {
+-            let wide = pcurve::exact_pcurves(&uncut, &uses_of(&self.edges, &edge_loops, None)?, fit, Some(d)).map_err(|e| e.to_string())?;
+-            for (l, w) in exact.iter_mut().zip(wide) {
+-                for (pc, w) in l.iter_mut().zip(w) {
+-                    if pc.is_none() && w.is_some() {
+-                        *pc = w;
+-                        uncut_forms = true;
++        .map_err(|e| e.to_string())?;
++        let (mut pcs, took_given) = match first {
++            pcurve::FacePcurves::Closed(pcs) => (pcs, false),
++            pcurve::FacePcurves::Open(mut exact) => {
++                // The producer's pcurve of each use with no closed form, where it gives one.
++                let mut took_given = false;
++                for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
++                    for ((pc, g), &(e, _)) in l.iter_mut().zip(g).zip(es) {
++                        // A use of an edge on a NURBS form runs in the form's parameter, not the curve's.
++                        let on_form = self.edges.get(e as usize).is_none_or(|x| x.form.is_some());
++                        if pc.is_none()
++                            && !on_form
++                            && let Some(c) = g
++                        {
++                            *pc = Some(c.clone());
++                            took_given = true;
++                        }
+                     }
+                 }
+-            }
+-        }
+-        // On a form of many turns a closed form does not say which turn each of its ends is on:
+-        // an arc's two ends came out turns apart. An edge that goes round the axis (an arc, a
+-        // helix) takes its pcurve from its own angle, followed ([`wound::pcurve`]); a ruling,
+-        // at one angle, keeps its closed form, which the loop's unwinding moves by whole turns.
+-        if wound {
+-            for (l, given) in edge_loops.iter().zip(exact.iter_mut()) {
+-                for (&(e, _), pc) in l.iter().zip(given.iter_mut()) {
+-                    if !matches!(self.edges.get(e as usize).map(|x| &x.curve), Some(BCurve::Line { .. })) {
+-                        *pc = None;
++                // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
++                // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
++                // closed form on it, and the kernel's trims are made for an edge off their surface. Its
++                // closed form is taken on the face's form not cut short (the same quarter grid, so the
++                // same parameters), and put on the range below as the others are ([`onto_form`]).
++                let mut uncut_forms = false;
++                if !wound
++                    && exact.iter().flatten().any(Option::is_none)
++                    && let (Some(e), Some(_)) = (extent, &form)
++                    && let Some((uncut, d)) = crate::kernel::form::surface_within(&label, e, 0.0)
++                {
++                    let wide = pcurve::exact_pcurves(&uncut, &uses_of(&self.edges, &edge_loops, None)?, fit, Some(d)).map_err(|e| e.to_string())?;
++                    for (l, w) in exact.iter_mut().zip(wide) {
++                        for (pc, w) in l.iter_mut().zip(w) {
++                            if pc.is_none() && w.is_some() {
++                                *pc = w;
++                                uncut_forms = true;
++                            }
++                        }
++                    }
++                }
++                // On a form of many turns a closed form does not say which turn each of its ends is on:
++                // an arc's two ends came out turns apart. An edge that goes round the axis (an arc, a
++                // helix) takes its pcurve from its own angle, followed ([`wound::pcurve`]); a ruling,
++                // at one angle, keeps its closed form, which the loop's unwinding moves by whole turns.
++                if wound {
++                    for (l, given) in edge_loops.iter().zip(exact.iter_mut()) {
++                        for (&(e, _), pc) in l.iter().zip(given.iter_mut()) {
++                            if !matches!(self.edges.get(e as usize).map(|x| &x.curve), Some(BCurve::Line { .. })) {
++                                *pc = None;
++                            }
++                        }
+                     }
+                 }
+-            }
+-        }
+ 
+-        // Without a kernel, a use with neither is refused below with why.
+-        let missing = exact.iter().flatten().any(Option::is_none);
+-        // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
+-        // are: made again on the form, they would have none.
+-        let made = match self.trims {
+-            _ if (uncut_forms || took_given) && !missing => {
+-                Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
+-            }
+-            // A face that winds round its axis is on a form SMLib's trims hop sheets on.
+-            _ if wound && missing => Some(self.wound_pcurves(&label, &edge_loops, &exact)?),
+-            Some(trims) if missing => {
+-                let domain = match box_on_form {
+-                    Some(d) => d,
+-                    None => match natural_box(&surface) {
+-                        Some(d) => d,
+-                        // An unbounded surface (a plane) is bounded where the face is: its
+-                        // boundary's box, with room round it.
+-                        None => self
+-                            .face_extent(fi)?
+-                            .and_then(|e| bounded_by(&surface, e, tol))
+-                            .ok_or_else(|| unsupported("a face on an unbounded surface without closed-form pcurves"))?,
+-                    },
++                // Without a kernel, a use with neither is refused below with why.
++                let missing = exact.iter().flatten().any(Option::is_none);
++                // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
++                // are: made again on the form, they would have none.
++                let made = match self.trims {
++                    _ if (uncut_forms || took_given) && !missing => {
++                        Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
++                    }
++                    // A face that winds round its axis is on a form SMLib's trims hop sheets on.
++                    _ if wound && missing => Some(self.wound_pcurves(&label, &edge_loops, &exact)?),
++                    Some(trims) if missing => {
++                        let domain = match box_on_form {
++                            Some(d) => d,
++                            None => match natural_box(&surface) {
++                                Some(d) => d,
++                                // An unbounded surface (a plane) is bounded where the face is: its
++                                // boundary's box, with room round it.
++                                None => self
++                                    .face_extent(fi)?
++                                    .and_then(|e| bounded_by(&surface, e, tol))
++                                    .ok_or_else(|| unsupported("a face on an unbounded surface without closed-form pcurves"))?,
++                            },
++                        };
++                        Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact)?)?)
++                    }
++                    _ => None,
+                 };
+-                Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact)?)?)
++                let pcs = pcurve::pcurves_within(&surface, &uses_of(&self.edges, &edge_loops, made.as_ref())?, fit, box_on_form)
++                    .map_err(|e| e.to_string())?;
++                (pcs, took_given)
+             }
+-            _ => None,
+         };
+-        let mut pcs =
+-            pcurve::pcurves_within(&surface, &uses_of(&self.edges, &edge_loops, made.as_ref())?, fit, box_on_form).map_err(|e| e.to_string())?;
+         // A spline face's trim that lies far off its edge (the kernel's drop settled on another part
+         // of the surface) is made again by following the edge along the surface.
+         if form.is_none() {
+diff --git a/solidcore/crates/solidcore-step/src/assembly_tests.rs b/solidcore/crates/solidcore-step/src/assembly_tests.rs
+index d088345c39aed8c1156fe442e4d012bb08db8e81..596dba0e106155b03b28474f22d2c9200f0de1c5 100644
+--- a/solidcore/crates/solidcore-step/src/assembly_tests.rs
++++ b/solidcore/crates/solidcore-step/src/assembly_tests.rs
+@@ -2518,3 +2518,96 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
+         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
+     assert!(refused.contains("held from its own start"), "{refused}");
+ }
++
++/// Three uses of a spline patch with different constant offsets. The uses share
++/// vertices, cross a loop boundary, and the middle one has a separate NURBS form.
++fn gap_fixture(offsets: [f64; 3]) -> (Assembly<'static>, BSurface, Vec<Vec<(u32, bool)>>, Vec<Vec<Curve2>>) {
++    let mut asm = Assembly::new(1e-5, None);
++    let a = asm.add_vertex([0.0; 3]).unwrap();
++    let b = asm.add_vertex([1.0, 1.0, 0.0]).unwrap();
++    let knots = vec![0.0, 0.0, 1.0, 1.0];
++    let surface = BSurface::Spline {
++        u_knots: knots.clone(),
++        v_knots: knots.clone(),
++        points: vec![vec![[0.0; 3], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
++    };
++    let pc = Curve2::Spline { knots, points: vec![[0.0; 2], [1.0; 2]] };
++    let interval = [0.0, 1.0];
++    for (i, z) in offsets.into_iter().enumerate() {
++        let ts: Vec<_> = (0..8).map(|j| f64::from(j) / 7.0).collect();
++        let knots = std::iter::once(0.0).chain(ts.iter().copied()).chain(std::iter::once(1.0)).collect();
++        let spline = BCurve::Spline { knots, points: ts.iter().map(|&t| [t, t, z]).collect() };
++        let (curve, form) = if i == 1 { (BCurve::Line { start: [0.0; 3], end: [1.0, 1.0, 0.0] }, Some((spline, interval))) } else { (spline, None) };
++        asm.edges.push(EdgeB { curve, interval, vertices: [a, b], tolerance: asm.tol, pcurve_tolerance: 0.25 * asm.tol, form, origin: None });
++    }
++    (asm, surface, vec![vec![(0, true), (1, false)], vec![(2, true)]], vec![vec![pc.clone(), pc.clone()], vec![pc]])
++}
++
++#[test]
++fn independent_gap_proofs_match_serial_bits_and_order() {
++    use solidcore_ops::cancel::{self, CancelToken};
++    let (asm, surface, loops, pcs) = gap_fixture([2e-5, 0.0, 7e-5]);
++    let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * asm.tol);
++    let face = GapFace::new(&surface, natural_box(&surface).unwrap()).unwrap().unwrap();
++    let queries = || asm.edge_gap_queries(&surface, &loops, &pcs, most).unwrap();
++    if !cfg!(target_arch = "wasm32") {
++        let want: Vec<_> = queries()
++            .into_iter()
++            .map(|q| face.same_parameter_gap(q.curve, q.interval, q.pcurve, q.floor, q.limits).unwrap().map(f64::to_bits))
++            .collect();
++        let token = CancelToken::new();
++        let got = cancel::within_plain_token(&token, || face.try_same_parameter_gaps(queries()));
++        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
++            assert_eq!(got.unwrap().into_iter().map(|b| b.map(f64::to_bits)).collect::<Vec<_>>(), want);
++        }
++        let counted = CancelToken::after_polls(10);
++        assert!(cancel::within_plain_token(&counted, || face.try_same_parameter_gaps(queries())).is_none());
++        assert_eq!(counted.polls(), Some(0));
++        assert!(cancel::within(&token.either(&counted), || face.try_same_parameter_gaps(queries())).is_none());
++        assert_eq!(counted.polls(), Some(0));
++        assert!(solidcore_ops::fuel::within(solidcore_ops::fuel::Fuel::Limit(10), || face.try_same_parameter_gaps(queries())).is_none());
++        let mut invalid = queries();
++        invalid[1].interval = [1.0, 0.0];
++        assert!(face.try_same_parameter_gaps(invalid).is_none());
++    }
++}
++
++#[test]
++fn raised_gaps_keep_serial_tolerances_notes_and_first_error() {
++    use solidcore_ops::cancel::{self, CancelToken};
++    for (offsets, fail) in [([2e-5, 0.0, 7e-5], false), ([2e-5, 2.0, 3.0], true)] {
++        for producers in [false, true] {
++            let run = |parallel: bool| {
++                let (mut asm, surface, loops, pcs) = gap_fixture(offsets);
++                let token = CancelToken::new();
++                let raise = || asm.raise_edges(&surface, &loops, &pcs, producers);
++                let result = if parallel { cancel::within_plain_token(&token, raise) } else { cancel::within(&token, raise) };
++                assert_eq!(result.is_err(), fail);
++                assert!(asm.edges[0].tolerance > asm.tol);
++                if fail {
++                    assert_eq!(asm.edges[2].tolerance.to_bits(), asm.tol.to_bits());
++                    assert_eq!(asm.edges[2].pcurve_tolerance.to_bits(), (0.25 * asm.tol).to_bits());
++                }
++                let edges: Vec<_> = asm.edges.iter().map(|e| (e.tolerance.to_bits(), e.pcurve_tolerance.to_bits())).collect();
++                let vertices: Vec<_> = asm.vertices.iter().map(|v| v.tolerance.to_bits()).collect();
++                (result, edges, vertices, asm.raised_edges)
++            };
++            assert_eq!(run(true), run(false));
++        }
++    }
++}
++
++#[test]
++fn dependent_or_incomplete_gap_inputs_stay_serial() {
++    let (mut asm, surface, mut loops, pcs) = gap_fixture([2e-5, 0.0, 7e-5]);
++    let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * asm.tol);
++    loops[1][0] = (0, false);
++    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
++    loops[1][0] = (u32::MAX, false);
++    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
++    loops[1][0] = (2, true);
++    assert!(asm.edge_gap_queries(&surface, &loops, &pcs[..1], most).is_none());
++    asm.edges[1].form = None;
++    asm.edges[2].curve = asm.edges[1].curve.clone();
++    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
++}
