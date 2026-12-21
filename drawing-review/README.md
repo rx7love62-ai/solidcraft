@@ -19,7 +19,12 @@ Implementation by @rx7love62-ai with AI-assisted development and testing. Base r
 
 The [combined patch](combined.patch) includes all ten changes on the same base. Start with a clean checkout and apply it once. Independent patches overlap in the drawing scene, tool state and tests. Applying all ten in sequence may need conflict resolution.
 
-The drawing and mesh test filters passed 1,637 engine tests and 467 drawing UI tests on Windows x64. Six tests were marked ignored. I also checked the changed document, engine and UI packages with Clippy and warnings denied.
-I ran the native checks on `aedad533f4` and verified patch application and reversal after the unrelated Forms update. GUI examples use the combined drawing build. The final work-accounting adjustment was checked in the engine suite. Local `cargo xtask ci` passed 15 of 20 stages and stopped at workspace Clippy on Windows because `record_all` is unused in the unchanged `apps/solidcraft/src/space_mouse.rs:415`. Later stages did not run.
+I checked the revised patches together on Windows x64 at `040be9a512`. The passing test counts by filter were geometry 353, kernel 2, document 67, drawing engine 1648, drawing UI 627. The opt-in thin-hatch run repeated 18 targeted tests. The listed runs had zero failures. These are local tests, including filtered suites. The long randomized hostile-input test was excluded from this combined run. Full workspace CI remains unverified.
 
-All illustrations use synthetic designs. The full local desktop build contains additional experimental changes. Timings from that build do not measure these individual changes.
+The independent patches and the combined version passed forward and reverse checks on the review base. Each also passed `git apply --check` on 0.69.0 (`201c9b5c48`) and on `cbdb443303`. A fresh check on main at 1fd6504826 passed for every patch. Checks on newer revisions cover patch compatibility only.
+
+Screenshots and earlier desktop measurements describe the original submission. The review update is covered by the regression tests.
+
+The source archive preserves the separate experimental triangle comparison. Apply only the combined patch or a single independent patch to a clean checkout.
+
+Combined patch SHA-256 `7ad7b974aecc79891f7de74d508f90a9ef39b8076c41f8a1fbb074ef75b4ee9e`.

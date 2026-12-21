@@ -30,6 +30,13 @@ index 0000000000000000000000000000000000000000..a246a0b6bc243ea23cee9685b1a32072
 +    "ui.sheet_page.uncut_warning": "警告　有 {count} 个零件未能剖切，按原形显示（{names}）"
 +  }
 +}
+diff --git a/attribution/pending/drawing-uncut-warning.md b/attribution/pending/drawing-uncut-warning.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f6772243076346f03ff893024aea448ed4f1e57
+--- /dev/null
++++ b/attribution/pending/drawing-uncut-warning.md
+@@ -0,0 +1 @@
++| assets/locales/pending/drawing-uncut-warning.json | SolidCraft contributors | Original uncut section warning and translations | MIT OR Apache-2.0 |
 diff --git a/crates/engine/src/cmd/drawing_check_tests.rs b/crates/engine/src/cmd/drawing_check_tests.rs
 index 4041ccc386980a9d1d093a2cbcd620dda5c50d44..fdea27f942f0063c4077b4b3f0b72e2e5e1efed3 100644
 --- a/crates/engine/src/cmd/drawing_check_tests.rs
@@ -55,10 +62,10 @@ index 4041ccc386980a9d1d093a2cbcd620dda5c50d44..fdea27f942f0063c4077b4b3f0b72e2e
      let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
      for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
 diff --git a/crates/engine/src/cmd/drawing_view_tests.rs b/crates/engine/src/cmd/drawing_view_tests.rs
-index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..92e92d82ec21629709947e70bcebf427d20f83c4 100644
+index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..fdef291ca2989dfb985047ca171b891d42761b26 100644
 --- a/crates/engine/src/cmd/drawing_view_tests.rs
 +++ b/crates/engine/src/cmd/drawing_view_tests.rs
-@@ -4764,6 +4764,15 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
+@@ -4764,6 +4764,45 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
      let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
      let (set, ..) = drawn_lines(&s, cut);
      assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
@@ -71,11 +78,41 @@ index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..92e92d82ec21629709947e70bcebf427
 +    let why = view.why.as_deref().unwrap();
 +    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
 +    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
++}
++
++/// A detail round the cut block leaves out the uncut mesh above it. A detail
++/// around the mesh corner keeps the warning, counting the two edges only once.
++#[test]
++fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
++    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
++    use solidcraft_geom::PlaneGeom;
++    let mut s = block();
++    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
++    let (mut s, [front, ..]) = three_views_of(s);
++    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
++    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
++    let mut detail = |corner: Vec3, x: f64| {
++        let centre = basis.to_local(corner);
++        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
++        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
++        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
++    };
++    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
++    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
++    let drawing = s.drawing("test").unwrap();
++    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
++    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
++    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
++    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
++    let parent = view(cut).uncut_bodies.as_deref().unwrap();
++    assert_eq!(parent.count, 1);
++    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
++    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
  }
  
  /// A line that keeps none of the parts gives the placeholder, and says why.
 diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
-index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657728cf4c8 100644
+index b104113f19dee383dcc0ff9719895ddf294581df..10ffba55bcdfc41543a3b74fab8e9140e97161d7 100644
 --- a/crates/engine/src/drawing_scene.rs
 +++ b/crates/engine/src/drawing_scene.rs
 @@ -207,6 +207,8 @@ pub struct ViewState {
@@ -96,28 +133,66 @@ index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657
      /// A section view's hatching ([`ViewState::hatches`]).
      hatches: Vec<HatchState>,
      /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
-@@ -1670,7 +1674,12 @@ fn draw(
+@@ -1669,14 +1673,16 @@ fn draw(
+     // A successful cut replaces this boundary with the shortened one below.
      let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
      let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
-     // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
-+    let uncut_bodies = measured.as_ref().ok().and_then(|(set, ..)| set.uncut_bodies.clone());
-     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
-+    let uncut = match (uncut, &uncut_bodies) {
-+        (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
-+        (why, _) => why,
-+    };
+-    // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
+-    let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
      // An offset section also says when it closed a step of its line.
-     let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
-         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
-@@ -1687,6 +1696,7 @@ fn draw(
+-    let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
+-        (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+-        (closed, uncut) => closed.or(uncut),
++    let closed = measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone());
++    let explain = |uncut: Option<String>| {
++        let uncut = match (closed.clone(), uncut) {
++            (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
++            (closed, uncut) => closed.or(uncut),
++        };
++        view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()))
+     };
+-    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
++    let failure_note = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
+     let none = |status| Drawn {
+         group: None,
+         status,
+@@ -1686,7 +1692,8 @@ fn draw(
+         unbroken: None,
          frame: None,
          owners: None,
-         why: why.clone(),
+-        why: why.clone(),
++        why: explain(failure_note.clone()),
 +        uncut_bodies: None,
          hatches: Vec::new(),
          chord_mm: None,
          fonts: Vec::new(),
-@@ -1847,6 +1857,7 @@ fn draw(
+@@ -1804,6 +1811,16 @@ fn draw(
+                 }
+                 Err(why) => return none(Status::Failed(why)),
+             };
++            // Count skipped placements by their surviving strokes, before adding the
++            // underlay's ownerless items. The parent still reports the whole section.
++            let kept = window
++                .filter(|_| set.uncut.is_some())
++                .map(|_| drew.iter().flatten().filter_map(|&at| lines.lines.get(at).map(|line| line.shown)).collect::<BTreeSet<_>>());
++            let (uncut, uncut_bodies) = set.uncut_summary(kept.as_ref());
++            let why = explain(match (uncut, &uncut_bodies) {
++                (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
++                (why, _) => why,
++            });
+             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
+             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
+             group.items.splice(0..0, under);
+@@ -1817,7 +1834,7 @@ fn draw(
+                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
+                 format!("{name}: {why}")
+             });
+-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
++            let says = why.into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+             let hatches = hatched
+                 .bodies
+                 .iter()
+@@ -1847,6 +1864,7 @@ fn draw(
                  frame: Some(frame),
                  owners,
                  why: says,
@@ -125,7 +200,7 @@ index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657
                  hatches,
                  chord_mm: Some(request.chord_mm),
                  fonts: Vec::new(),
-@@ -2177,6 +2188,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
+@@ -2177,6 +2195,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
          frame: None,
          owners: None,
          why: None,
@@ -133,7 +208,7 @@ index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657
          hatches: Vec::new(),
          chord_mm: None,
          fonts: Vec::new(),
-@@ -2214,6 +2226,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
+@@ -2214,6 +2233,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
          frame: Some(frame),
          owners: None,
          why: None,
@@ -141,7 +216,7 @@ index b104113f19dee383dcc0ff9719895ddf294581df..388943c7c2248c37321f138e1feae657
          hatches: Vec::new(),
          chord_mm: Some(CHORD_MM),
          fonts,
-@@ -3424,6 +3437,7 @@ fn assemble<D: Borrow<Drawn>>(
+@@ -3424,6 +3444,7 @@ fn assemble<D: Borrow<Drawn>>(
              status,
              stats: drawn.stats,
              why: drawn.why.clone(),
@@ -234,22 +309,49 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..59447df4873d65ecb95d7609e57580a9
              status: Status::Drawn,
              stats: None,
 diff --git a/crates/engine/src/drawing_view.rs b/crates/engine/src/drawing_view.rs
-index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c469ca620 100644
+index ca20855fada839b1a899edd9e680b110db650e27..b1c56b4687b8616498e9fcd69d8524210141e257 100644
 --- a/crates/engine/src/drawing_view.rs
 +++ b/crates/engine/src/drawing_view.rs
 @@ -185,6 +185,8 @@ pub struct ShownSet {
      pub bodies: Vec<Shown>,
      /// In a section view, which of its parts it draws uncut, and why ([`measured`]).
      pub uncut: Option<String>,
-+    /// The same skipped occurrences, for a translated warning beside the view.
-+    pub(crate) uncut_bodies: Option<Arc<UncutBodies>>,
++    /// Keep each skipped placement until a detail view has clipped its strokes.
++    uncut_placements: Vec<UncutPlacement>,
      /// In an offset section view, that a step of its line was closed, and which
      /// ([`ModelBody::section_note`]): a closed step is never silent.
      pub closed: Option<String>,
-@@ -195,6 +197,48 @@ pub struct ShownSet {
+@@ -195,6 +197,80 @@ pub struct ShownSet {
      section_edges: BTreeMap<usize, SectionEdges>,
  }
  
++#[derive(Clone)]
++struct UncutPlacement {
++    /// Index among the section's shown bodies, as in a projected line.
++    shown: usize,
++    /// A failed cut's reason, or none for a mesh.
++    failure: Option<String>,
++}
++
++fn uncut_reason<'a>(placements: impl Iterator<Item = &'a UncutPlacement>) -> Option<String> {
++    let (mut meshes, mut failed, mut why_failed) = (0usize, 0usize, None);
++    for part in placements {
++        if let Some(why) = &part.failure {
++            failed += 1;
++            why_failed.get_or_insert(why);
++        } else {
++            meshes += 1;
++        }
++    }
++    let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
++    let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
++    let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
++    match (meshes, failed) {
++        (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
++        (meshes, failed) => meshes.or(failed),
++    }
++}
++
 +/// A section's skipped placements. The total counts occurrences, even when several
 +/// share the same definition. Keep only a few example names for the sheet.
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,10 +361,15 @@ index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c
 +}
 +
 +#[derive(Default)]
-+struct UncutNames<'a>(Vec<(&'a str, usize)>);
++struct UncutNames<'a>(Vec<(Cow<'a, str>, usize)>);
 +
 +impl<'a> UncutNames<'a> {
 +    fn add(&mut self, name: &'a str) {
++        let name = if name.chars().any(char::is_control) {
++            Cow::Owned(name.chars().filter(|c| !c.is_control()).collect::<String>())
++        } else {
++            Cow::Borrowed(name)
++        };
 +        if let Some((_, n)) = self.0.iter_mut().find(|(seen, _)| *seen == name) {
 +            *n += 1;
 +        } else if self.0.len() < 3 {
@@ -277,7 +384,7 @@ index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c
 +        let mut names = Vec::new();
 +        let mut shown = 0;
 +        for (name, copies) in self.0 {
-+            let mut chars = name.chars().filter(|c| !c.is_control());
++            let mut chars = name.chars();
 +            let mut label: String = chars.by_ref().take(32).collect();
 +            if label.trim().is_empty() || chars.next().is_some() {
 +                label.push('…');
@@ -295,60 +402,89 @@ index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c
  /// Edges of a section that draw differently from edges of a plain model view.
  #[derive(Clone, Default)]
  struct SectionEdges {
-@@ -824,7 +868,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
+@@ -221,6 +297,22 @@ impl SectionEdges {
+ }
+ 
+ impl ShownSet {
++    /// A detail only reports the placements whose lines survived its window. Count a
++    /// placement once, even if the window kept several pieces of the same line.
++    pub(crate) fn uncut_summary(&self, kept: Option<&BTreeSet<usize>>) -> (Option<String>, Option<Arc<UncutBodies>>) {
++        let parts = self.uncut_placements.iter().filter(|p| kept.is_none_or(|shown| shown.contains(&p.shown)));
++        let mut names = UncutNames::default();
++        let mut count = 0;
++        for part in parts.clone() {
++            if let Some(shown) = self.bodies.get(part.shown) {
++                names.add(&shown.body);
++                count += 1;
++            }
++        }
++        let reason = if kept.is_some() { uncut_reason(parts) } else { self.uncut.clone() };
++        (reason, names.summary(count))
++    }
++
+     /// The shown body in place.
+     pub fn body(&self, shown: &Shown) -> Option<&ModelBody> {
+         self.state.bodies.get(shown.index)
+@@ -824,7 +916,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
      if bodies.is_empty() {
          Err(Unmeasured::NoBodies)
      } else {
 -        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
-+        Ok(ShownSet { state, bodies, uncut: None, uncut_bodies: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
++        Ok(ShownSet { state, bodies, uncut: None, uncut_placements: Vec::new(), closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
      }
  }
  
-@@ -1091,6 +1135,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+@@ -1090,7 +1182,8 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+     let offset = cut.line.kind().cuts_by_region();
      let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
      let mut state = ModelState::clone(&set.state);
-     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
-+    let mut uncut_names = UncutNames::default();
+-    let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
++    let mut bodies = Vec::new();
++    let mut uncut_placements = Vec::new();
      let mut cut_bodies = BTreeMap::new();
      let to_cut: Vec<&ModelBody> = match &planes {
          Ok(_) => set.bodies.iter().filter(|s| !s.reference).filter_map(|s| set.body(s)).filter(|b| !b.body.is_mesh()).collect(),
-@@ -1171,6 +1216,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+@@ -1170,7 +1263,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+             continue;
          }
          if body.body.is_mesh() {
-             meshes += 1;
-+            uncut_names.add(&shown.body);
+-            meshes += 1;
++            uncut_placements.push(UncutPlacement { shown: bodies.len(), failure: None });
              bodies.push(shown.clone());
              continue;
          }
-@@ -1197,6 +1243,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+@@ -1196,8 +1289,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+             }
              SectionCut::Away => {}
              SectionCut::Failed(why) => {
-                 failed += 1;
-+                uncut_names.add(&shown.body);
-                 why_failed.get_or_insert(why);
+-                failed += 1;
+-                why_failed.get_or_insert(why);
++                uncut_placements.push(UncutPlacement { shown: bodies.len(), failure: Some(why) });
                  bodies.push(shown.clone());
              }
-@@ -1206,13 +1253,14 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+         }
+@@ -1205,14 +1297,8 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
+     if set.bodies.iter().any(|b| !b.reference) && !bodies.iter().any(|b| !b.reference) {
          return Err(Unmeasured::CutAway);
      }
-     let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
-+    let uncut_bodies = uncut_names.summary(meshes + failed);
-     let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
-     let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
-     let uncut = match (meshes, failed) {
-         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
-         (meshes, failed) => meshes.or(failed),
-     };
+-    let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
+-    let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
+-    let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
+-    let uncut = match (meshes, failed) {
+-        (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
+-        (meshes, failed) => meshes.or(failed),
+-    };
 -    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
-+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, uncut_bodies, closed, cut: cut_bodies, section_edges }, cuts))
++    let uncut = uncut_reason(uncut_placements.iter());
++    Ok((ShownSet { state: Arc::new(state), bodies, uncut, uncut_placements, closed, cut: cut_bodies, section_edges }, cuts))
  }
  
  /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
-@@ -1626,6 +1674,36 @@ mod tests {
+@@ -1626,6 +1712,40 @@ mod tests {
          let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
          assert!(result.cut.is_empty());
          assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
-+        let summary = result.uncut_bodies.as_deref().unwrap();
++        let summary = result.uncut_summary(None).1.unwrap();
 +        assert_eq!((summary.count, summary.names.as_str()), (4, "Block 0, Block 1, Block 2, …"));
 +        assert_eq!(result.bodies, set.bodies);
 +        for shown in &result.bodies {
@@ -360,8 +496,12 @@ index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c
 +        let (assembly, _) = crate::drawing_scene::tests::two_cubes();
 +        let copies = shown(&assembly).unwrap();
 +        let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&copies, &cut)).unwrap();
-+        let summary = result.uncut_bodies.as_deref().unwrap();
++        let summary = result.uncut_summary(None).1.unwrap();
 +        assert_eq!((summary.count, summary.names.as_str()), (2, "Cube ×2"));
++        let (why, summary) = result.uncut_summary(Some(&BTreeSet::from([1])));
++        let summary = summary.unwrap();
++        assert_eq!((summary.count, summary.names.as_str()), (1, "Cube"));
++        assert_eq!(why.as_deref(), Some("1 body is drawn uncut: cancelled"));
 +        assert_eq!(result.bodies, copies.bodies);
 +    }
 +
@@ -371,39 +511,46 @@ index ca20855fada839b1a899edd9e680b110db650e27..b310d322528c9977991c85c79d4a210c
 +    fn uncut_warning_counts_placements_and_bounds_the_names() {
 +        let mut names = UncutNames::default();
 +        let long = "長".repeat(50);
-+        for name in ["Pin", "Cover\n", &long, "Omitted", "Pin"] {
++        for name in ["Pin", "Cover\n", "Co\tver", &long, "Omitted", "Pin"] {
 +            names.add(name);
 +        }
-+        let summary = names.summary(5).unwrap();
-+        assert_eq!(summary.count, 5);
-+        assert_eq!(summary.names, format!("Pin ×2, Cover, {}…, …", "長".repeat(32)));
++        let summary = names.summary(6).unwrap();
++        assert_eq!(summary.count, 6);
++        assert_eq!(summary.names, format!("Pin ×2, Cover ×2, {}…, …", "長".repeat(32)));
 +        assert!(UncutNames::default().summary(0).is_none());
      }
  
      /// A half section keeps three quarters (#13046). On the front view (paper x is model X, paper y
 diff --git a/crates/engine/src/drawing_view_hatch.rs b/crates/engine/src/drawing_view_hatch.rs
-index a8928840e55c0810f7f487167b090ca6bdae8ca9..eb4c4ba3c1e20210d33a55f2a9507f7c699c33c9 100644
+index a8928840e55c0810f7f487167b090ca6bdae8ca9..ceb54b4b24857063546214fbdfad45f10cba1ec3 100644
 --- a/crates/engine/src/drawing_view_hatch.rs
 +++ b/crates/engine/src/drawing_view_hatch.rs
-@@ -797,7 +797,8 @@ mod tests {
+@@ -797,7 +797,15 @@ mod tests {
          let mut state = ModelState::default();
          state.bodies = model_bodies;
          let state = Arc::new(state);
 -        let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
-+        let set =
-+            ShownSet { state, bodies: shown_bodies, uncut: None, uncut_bodies: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
++        let set = ShownSet {
++            state,
++            bodies: shown_bodies,
++            uncut: None,
++            uncut_placements: Vec::new(),
++            closed: None,
++            cut: cut_map,
++            section_edges: BTreeMap::new(),
++        };
          let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
  
          let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
 diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
-index 2cb9533bcbc2e1777c313071cc592aaca0024006..ebbcd019d7c9eacc409a8ba6b75cf0342c7fd55c 100644
+index 2cb9533bcbc2e1777c313071cc592aaca0024006..005846089813866085b7d45d36040f8b6ee7f2fc 100644
 --- a/crates/engine/src/drawing_view_lines.rs
 +++ b/crates/engine/src/drawing_view_lines.rs
 @@ -1172,6 +1172,7 @@ mod tests {
              state: both.state.clone(),
              bodies: both.bodies[1..].to_vec(),
              uncut: None,
-+            uncut_bodies: None,
++            uncut_placements: Vec::new(),
              closed: None,
              cut: Default::default(),
              section_edges: Default::default(),
@@ -462,10 +609,10 @@ index 39791010da8001bb78642117edcd0e9d8ab4ab60..2c8fabb3e90df517f136f4f0ac02039c
      painter.rect_filled(chip, chip.height() / 2.0, t.panel);
      painter.galley(at, galley, colour);
 diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
-index a21b89da23e8ab6a970a23edefef872f68539a3e..3ad278be20c094591dfe0526402d5c98c8acc17c 100644
+index a21b89da23e8ab6a970a23edefef872f68539a3e..e3295354e91c70c9df4f700e110676348592dc29 100644
 --- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
 +++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
-@@ -6904,6 +6904,52 @@ fn a_views_state_is_in_words() {
+@@ -6904,6 +6904,64 @@ fn a_views_state_is_in_words() {
      assert!(words(&Status::Drawn, false).is_empty());
  }
  
@@ -474,6 +621,8 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..3ad278be20c094591dfe0526402d5c98
 +#[test]
 +fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
 +    use solidcraft_engine::drawing_view::UncutBodies;
++    // This test can be the first UI call in a fresh process.
++    crate::i18n::install();
 +    let ctx = egui::Context::default();
 +    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
 +    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
@@ -498,19 +647,29 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..3ad278be20c094591dfe0526402d5c98
 +        });
 +        for shape in &out.shapes {
 +            if let egui::Shape::Text(text) = &shape.shape {
-+                assert!(canvas.contains(text.pos), "the section extends off screen, but its words must be visible");
++                let bounds = text.visual_bounding_rect();
++                assert!(canvas.contains_rect(bounds), "the whole label must be visible: {bounds:?} in {canvas:?}");
 +            }
 +        }
 +        texts(&out.shapes).join(" ")
 +    };
 +    let current = paint(&view, &[]);
-+    assert!(current.contains("2") && current.contains("Pin ×2") && !current.contains("Needs update"), "{current}");
 +    let stale = paint(&view, &[7]);
-+    assert!(stale.contains("Needs update") && stale.contains("Pin ×2"), "{stale}");
++    for label in [&current, &stale] {
++        assert!(label.contains("Warning — parts shown uncut"), "{label}");
++        assert!(label.contains("(2)"), "{label}");
++        assert!(label.contains("Pin ×2"), "{label}");
++    }
++    assert!(!current.contains("Needs update"), "{current}");
++    assert!(stale.contains("Needs update"), "{stale}");
 +    view.status = Status::Failed("too many lines".into());
 +    let failed = paint(&view, &[]);
 +    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
 +    view.status = Status::Drawn;
++    let long = "W".repeat(32);
++    view.uncut_bodies = Some(Arc::new(UncutBodies { count: 1, names: long.clone() }));
++    let wrapped = paint(&view, &[]);
++    assert!(wrapped.contains("(1)") && wrapped.contains(&long), "{wrapped}");
 +    view.uncut_bodies = None;
 +    assert!(paint(&view, &[]).is_empty());
 +}

@@ -74,6 +74,13 @@ index d35329c35943d9bda8e0587d694352468b77f050..15de7dbde9198f180480078a47948f9a
      "ui.drawing_section.step_turn": "单击剖切线转折的位置。按住 Shift 保持水平或竖直。",
      "ui.drawing_section.title": "剖视图"
    }
+diff --git a/attribution/pending/drawing-section-tool.md b/attribution/pending/drawing-section-tool.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7d6a044262b51122c56c374cdf9e83a67b24665
+--- /dev/null
++++ b/attribution/pending/drawing-section-tool.md
+@@ -0,0 +1 @@
++| assets/locales/pending/drawing-section-tool.json | SolidCraft contributors | Original Section View instructions and translations | MIT OR Apache-2.0 |
 diff --git a/crates/ui-egui/src/drawing_sheet_page.rs b/crates/ui-egui/src/drawing_sheet_page.rs
 index 39791010da8001bb78642117edcd0e9d8ab4ab60..4f848dcea3f118b05b23e51b763281d856d24902 100644
 --- a/crates/ui-egui/src/drawing_sheet_page.rs
@@ -136,7 +143,7 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..082c505fbc20c3df5854208488f531a9
  /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
  /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
 diff --git a/crates/ui-egui/src/drawing_workspace/section.rs b/crates/ui-egui/src/drawing_workspace/section.rs
-index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd20edd4da 100644
+index b8bd00b986ec6197c4729916fe7097bb7553db57..c66976f479af613398e802409374948167beffe6 100644
 --- a/crates/ui-egui/src/drawing_workspace/section.rs
 +++ b/crates/ui-egui/src/drawing_workspace/section.rs
 @@ -1,4 +1,5 @@
@@ -170,7 +177,7 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
  use crate::ui_kit;
  
  /// How far beside a view's boundary the line may start, in paper mm: a cutting line runs past the
-@@ -137,13 +139,83 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
+@@ -137,13 +139,98 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
      }
  }
  
@@ -178,7 +185,22 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +/// straight stroke, so take its two extremes, never the bounding box of a curve.
 +fn straight_ends(path: &[Seg2]) -> Option<[Vec2; 2]> {
 +    let super::edge_pick::Shape::Straight([a, b]) = super::edge_pick::shape_of(path) else { return None };
-+    (a.is_finite() && b.is_finite() && a.dist(b) >= LEAST_MM).then_some([a, b])
++    let length = a.dist(b);
++    (length.is_finite() && length >= LEAST_MM).then_some([a, b])
++}
++
++/// Compare only straight strokes long enough for a cut. Cull distant items before
++/// classifying their paths, without letting a nearer curve narrow the search.
++fn nearest_straight(items: &[Item], point: Vec2, mut band: f64) -> Option<([Vec2; 2], f64)> {
++    let mut best = None;
++    for item in items {
++        let Item::Stroke { path, .. } = item else { continue };
++        let Some((_, distance)) = drawing_scene::nearest_stroke(std::slice::from_ref(item), point, band) else { continue };
++        let Some(ends) = straight_ends(path) else { continue };
++        band = distance;
++        best = Some((ends, distance));
++    }
++    best
 +}
 +
 +/// A model stroke (including a displayed hidden edge), sketch or centre annotation.
@@ -194,9 +216,10 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +    let mut near = band;
 +    if let Some(hit) = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).ok()?
 +        && accepts(hit.view)
++        && let Some(ends) = straight_ends(&hit.path)
 +    {
 +        near = hit.distance_mm;
-+        best = straight_ends(&hit.path).map(|ends| (hit.view, ends));
++        best = Some((hit.view, ends));
 +    }
 +    let drawing = app.session.drawing("drawing.inspect").ok()?;
 +    for group in &shown.scene.groups {
@@ -204,7 +227,7 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +        if !matches!(group.kind, ObjectKind::Sketch | ObjectKind::CentreLine | ObjectKind::CentreMark) {
 +            continue;
 +        }
-+        let Some((index, distance)) = drawing_scene::nearest_stroke(&group.items, point, near) else { continue };
++        let Some((ends, distance)) = nearest_straight(&group.items, point, near) else { continue };
 +        let owner = match group.kind {
 +            ObjectKind::Sketch => {
 +                let Some(sketch) = drawing.sheet_sketch(id).filter(|s| !s.format) else { continue };
@@ -219,11 +242,9 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +            ObjectKind::CentreMark => Some(drawing.centre_marks.by_id(id).map_or(id, |mark| mark.view)),
 +            _ => continue,
 +        };
-+        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet))
-+            && let Some(Item::Stroke { path, .. }) = group.items.get(index)
-+        {
++        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet)) {
 +            near = distance;
-+            best = straight_ends(path).map(|ends| (owner, ends));
++            best = Some((owner, ends));
 +        }
 +    }
 +    best
@@ -240,7 +261,8 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +                let band = HOVER_BAND / super::edge_pick::at_scale(at);
 +                if let Some((view, [mut a, mut b])) = existing_line(app, sheet, draft.parent, point, band) {
 +                    // On a half section the end nearest the click is the turn.
-+                    if draft.half && point.dist(a) < point.dist(b) {
++                    // Prefer the original second end on a tie.
++                    if draft.half && cad_geom::dimension::nearest_within([b.into(), a.into()], point.into(), f64::MAX) == Some(1) {
 +                        std::mem::swap(&mut a, &mut b);
 +                    }
 +                    preview(painter, at, SectionKind::Full, &[a, b], None);
@@ -255,7 +277,7 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
                  match draft.parent.or_else(|| view_near(objects, point)) {
                      Some(view) => draft.start = Some((view, point)),
                      None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
-@@ -373,6 +445,42 @@ mod tests {
+@@ -373,6 +460,60 @@ mod tests {
          assert_eq!(h.app.drawing_workspace.section.map(|d| (d.start, d.sheet)), Some((None, Some(sheet + 1))));
      }
  
@@ -283,6 +305,24 @@ index b8bd00b986ec6197c4729916fe7097bb7553db57..f855aed31906f8ae3b22dae3ffa513fd
 +        h.app.run("drawing.view.edit", json!({"view": made["view"], "set":{"visual_style":"visible"}})).unwrap();
 +        assert!(settle(&mut h).is_none());
 +        assert!(existing_line(&mut h.app, sheet, None, point, 0.25).is_none());
++    }
++
++    #[test]
++    fn a_short_sketch_stroke_cannot_hide_a_projected_edge_or_a_line_in_the_same_sketch() {
++        let (mut h, sheet, front, _) = front_view();
++        h.app.run("drawing.sketch.create", json!({"owner": ids::encode(sheet)})).unwrap();
++        h.app.run("sketch.line", json!({"points": [[149.95,145.15],[150.05,145.15]], "infer": false})).unwrap();
++        h.app.run("sketch.line", json!({"points": [[120,145.4],[180,145.4]], "infer": false})).unwrap();
++        h.app.run("sketch.finish", json!({})).unwrap();
++        // At half scale the block's lower edge runs 50 mm along y = 145.
++        let point = Vec2::new(150.0, 145.15);
++        assert!(drawing_scene::line_at(&mut h.app.session, sheet, point, 0.3).unwrap().is_some());
++        for (y, expected_y, length) in [(145.15, 145.0, 50.0), (145.24, 145.4, 60.0)] {
++            let (owner, [a, b]) = existing_line(&mut h.app, sheet, Some(front), Vec2::new(150.0, y), 0.3).unwrap();
++            assert_eq!(owner, front);
++            assert!((a.y - expected_y).abs() < 1e-6 && (b.y - expected_y).abs() < 1e-6, "{y}: {a:?} {b:?}");
++            assert!((a.dist(b) - length).abs() < 1e-6);
++        }
 +    }
 +
 +    #[test]

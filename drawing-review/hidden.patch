@@ -30,6 +30,13 @@ index 0000000000000000000000000000000000000000..eadecd1597c1080645dd19b8512b98b6
 +    "ui.drawing_dimension_tool.prefer_hidden": "优先选择隐藏线"
 +  }
 +}
+diff --git a/attribution/pending/drawing-dimension-hidden-lines.md b/attribution/pending/drawing-dimension-hidden-lines.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..56250b349f1b3a65e5bf82a35489188d4eff9a10
+--- /dev/null
++++ b/attribution/pending/drawing-dimension-hidden-lines.md
+@@ -0,0 +1 @@
++| assets/locales/pending/drawing-dimension-hidden-lines.json | SolidCraft contributors | Original Prefer hidden lines label and translations | MIT OR Apache-2.0 |
 diff --git a/crates/engine/src/cmd/drawing_scene.rs b/crates/engine/src/cmd/drawing_scene.rs
 index 9b42b5daac2d5585b5eea0213431a56c2528a0b7..4c4cc0ac81773838af3e55cd53ab6f231a832161 100644
 --- a/crates/engine/src/cmd/drawing_scene.rs
@@ -174,7 +181,7 @@ index b104113f19dee383dcc0ff9719895ddf294581df..8c66823981d2baa2356ea84915781e5d
                  group: Some(Arc::new(group)),
                  status: Status::Drawn,
 diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
-index 12e82e14d3e08c0b1a00d149a165c82751474c87..9a10beb691d77dad53c482a7ae631140c980274d 100644
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..5334d02a65c1ff1e84cac8865b5ca88faecf7d9d 100644
 --- a/crates/engine/src/drawing_scene_tests.rs
 +++ b/crates/engine/src/drawing_scene_tests.rs
 @@ -1141,6 +1141,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
@@ -185,10 +192,33 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..9a10beb691d77dad53c482a7ae631140
          items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
      };
      let drawn = Drawn {
-@@ -4530,6 +4531,54 @@ fn a_press_names_the_line_under_it() {
+@@ -4530,6 +4531,77 @@ fn a_press_names_the_line_under_it() {
      assert!(s.execute("drawing.scene.line", &json!({"sheet": "no such", "point_mm": [0.0, 0.0]})).is_err());
  }
  
++/// Two separate cylinders have the same rim in front projection. Even well away
++/// from a seam, picking the omitted circle should name the back cylinder's edge.
++#[test]
++fn hidden_dimension_priority_picks_the_covered_circle_in_each_quadrant() {
++    let mut s = Session::default();
++    for (body, y) in [("FrontPin", 0), ("BackPin", 20)] {
++        run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[0,y,0],"axis":"Y","body_name":body,"operation":"new"}));
++    }
++    run(&mut s, "drawing.create", json!({}));
++    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
++    run(&mut s, "drawing.view.base", front);
++    let sheet = s.doc.drawings[0].sheets[0].id;
++    for point in [[106.0, 168.0], [94.0, 168.0], [94.0, 152.0], [106.0, 152.0]] {
++        let ordinary = line_under(&mut s, sheet, point, 0.1);
++        assert_eq!(ordinary["body"], "FrontPin", "{point:?}: {ordinary}");
++        let p = json!({"sheet": "Sheet 1", "point_mm": point, "band_mm": 0.1, "prefer_hidden": true});
++        let hit = run(&mut s, "drawing.scene.line", p);
++        assert_eq!(hit["line"]["body"], "BackPin", "{point:?}: {hit}");
++        assert_eq!(hit["line"]["source"]["kind"], "edge");
++        assert_eq!(line_under(&mut s, sheet, point, 0.1), ordinary);
++    }
++}
++
 +/// A 45 mm cover hides the plate's top edge. A 6 mm notch at x=30 leaves
 +/// 100 - (30 + 6) = 64 mm of that edge to the right, including the covered part.
 +#[test]
@@ -241,7 +271,7 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..9a10beb691d77dad53c482a7ae631140
  /// lies at z 20 and x 10..30, drawn with the percent taking it in.
  #[test]
 diff --git a/crates/engine/src/drawing_view_exact.rs b/crates/engine/src/drawing_view_exact.rs
-index 48eb565f2aa82162ef307dce34503a52aa48b0c2..88a72021ceef49e9acbe9a45fc6975460b5a034f 100644
+index 48eb565f2aa82162ef307dce34503a52aa48b0c2..921bcdf5df63cd89d3395a1a35142e7a5abc9d91 100644
 --- a/crates/engine/src/drawing_view_exact.rs
 +++ b/crates/engine/src/drawing_view_exact.rs
 @@ -71,6 +71,8 @@ pub(super) struct Exact {
@@ -275,18 +305,75 @@ index 48eb565f2aa82162ef307dce34503a52aa48b0c2..88a72021ceef49e9acbe9a45fc697546
 +                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
 +                        && exact.covered_edges.len() < MAX_COVERED_EDGES
 +                        && matches!(source, Source::Edge { .. })
-+                        && matches!(piece.accuracy, CurveAccuracy::Analytic)
-+                        && let [seg @ (Seg2::Line { .. } | Seg2::Arc { .. })] = piece.geometry.as_slice()
-+                        && seg.length() > EPS
 +                    {
-+                        let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
-+                        if paper_arc_fits(&paper) {
-+                            exact.covered_edges.push((i, source, paper));
++                        let remaining = MAX_COVERED_EDGES - exact.covered_edges.len();
++                        for seg in covered_segments(piece).take(remaining) {
++                            let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
++                            if paper_arc_fits(&paper) {
++                                exact.covered_edges.push((i, source, paper));
++                            }
 +                        }
 +                    }
                      continue;
                  };
                  // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
+@@ -649,6 +671,24 @@ impl Calls<'_> {
+     }
+ }
+ 
++/// HLR can split one circular edge into several rational quadratics. Keep each
++/// exact span with its edge, without flattening other conics or accepting chords.
++fn covered_segments(piece: &hlr::Piece) -> impl Iterator<Item = Seg2> {
++    let geometry = match piece.accuracy {
++        CurveAccuracy::Analytic => piece.geometry.as_slice(),
++        _ => &[],
++    };
++    geometry.iter().filter_map(move |&seg| {
++        let seg = match seg {
++            Seg2::Line { .. } if geometry.len() == 1 => seg,
++            Seg2::Arc { .. } => seg,
++            Seg2::Conic { a, apex, b, w } => circular(a, apex, b, w)?,
++            _ => return None,
++        };
++        (seg.length() > EPS).then_some(seg)
++    })
++}
++
+ /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
+ /// cut on chords within `chord`: a piece inside is kept as it is and a line is cut where it
+ /// crosses. Another curve is cut on its chords, and an arc's part (a circular conic's too) then
+@@ -1352,6 +1392,31 @@ mod tests {
+         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
+     }
+ 
++    #[test]
++    fn covered_picks_keep_both_quarters_of_a_circle_but_no_ellipse_or_sampled_path() {
++        let (a, apex, b) = quarter(false);
++        let w = FRAC_1_SQRT_2;
++        let mut piece = hlr::Piece {
++            t: [0.0, 1.0],
++            visibility: Visibility::Hidden,
++            covered: true,
++            geometry: vec![Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: b, apex: Vec2::new(-4.0, 7.0), b: Vec2::new(-4.0, 2.0), w }],
++            accuracy: CurveAccuracy::Analytic,
++        };
++        let arcs: Vec<_> = covered_segments(&piece).collect();
++        assert_eq!(arcs.len(), 2);
++        assert!(arcs[0].start().dist(a) < EPS && arcs[1].end().dist(Vec2::new(-4.0, 2.0)) < EPS);
++        for arc in arcs {
++            let Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("expected an analytic arc") };
++            assert!(center.dist(Vec2::new(1.0, 2.0)) < EPS && (radius - 5.0).abs() < EPS && (sweep - FRAC_PI_2).abs() < EPS);
++        }
++        piece.geometry = vec![Seg2::Conic { a, apex, b: Vec2::new(1.0, 5.0), w }];
++        assert!(covered_segments(&piece).next().is_none());
++        piece.geometry = vec![Seg2::Line { a, b }];
++        piece.accuracy = CurveAccuracy::Sampled { max_sample_deviation_mm: 0.01 };
++        assert!(covered_segments(&piece).next().is_none());
++    }
++
+     /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and
+     /// counted; a hidden piece is drawn only when hidden lines are asked for. Tested here on the
+     /// pieces' values, because no body drawn exact can leave `hlr` uncertain through commands: a
 diff --git a/crates/engine/src/drawing_view_lines.rs b/crates/engine/src/drawing_view_lines.rs
 index 2cb9533bcbc2e1777c313071cc592aaca0024006..2c6bda1f3e3d4f8987fc46722de654b5c4dd63cd 100644
 --- a/crates/engine/src/drawing_view_lines.rs
@@ -325,18 +412,18 @@ index be29001d2d621e06fc996963b38a2cb848d5e6d7..862027734bf15692bd00042f8c9f2b18
  
  fn one_mm() -> f64 {
 diff --git a/crates/ui-egui/src/drawing_workspace.rs b/crates/ui-egui/src/drawing_workspace.rs
-index bd9be1a12710868afa944be9dae8d874bdb5188e..6f139e3b24d05711c2d55e82b66061e8d9c3b9bd 100644
+index bd9be1a12710868afa944be9dae8d874bdb5188e..8c41beb75be86d77e2c799e00fbcd93fa5597323 100644
 --- a/crates/ui-egui/src/drawing_workspace.rs
 +++ b/crates/ui-egui/src/drawing_workspace.rs
-@@ -60,6 +60,8 @@ pub struct State {
-     breaks: Option<breaks::Draft>,
-     export: Option<export::ExportForm>,
+@@ -62,6 +62,8 @@ pub struct State {
      dimension: Option<dimension::Draft>,
-+    /// Only applies while the Dimension tool is in hand.
-+    prefer_hidden_dimension: bool,
      edge_hover: Option<edge_pick::Hover>,
      dimension_edit: Option<panels::DimensionEdit>,
++    /// Only applies while the Dimension tool is in hand.
++    prefer_hidden_dimension: bool,
      balloon: Option<balloon::Draft>,
+     balloon_edit: Option<balloon::Edit>,
+     /// The picture Insert Image places next (#19031).
 @@ -144,6 +146,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
          app.drawing_workspace.section = None;
          app.drawing_workspace.breaks = None;

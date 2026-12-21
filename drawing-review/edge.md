@@ -2,6 +2,10 @@
 
 A drafter can reuse the endpoints of a straight line when starting a drawing section.
 
+## Review follow-up
+
+Only valid straight strokes participate in distance ranking. A short segment can no longer hide a usable model edge or a longer stroke in the same sketch. The regression covers both choices, with an ineligible 0.1 mm segment closer to the pointer. Length and nearest-end checks use existing solidcore geometry helpers.
+
 ## Behaviour
 
 With Section View active, Shift-click an eligible projected line or sheet sketch stroke, then choose the side and place the view. A plain first click retains manual drawing. Shift on the second click still constrains the direction.
@@ -14,7 +18,7 @@ Try a pocket edge and a sheet sketch. Cancel and repeat. Place the section, undo
 
 The projected edge and sheet sketch tests took the selected endpoints, retained the parent and allowed cancellation. Curves and short strokes were refused. At 960 × 600 I panned so the placement click landed on the canvas clear of the tool panel. A scripted attempt behind that panel timed out. The unobstructed run passed at both sizes.
 
-I tested the drawing changes together on Windows x64. I checked this standalone patch by applying and reversing it against the base revision. The drawing and mesh test filters passed 1,637 engine tests and 467 drawing UI tests on Windows x64. Six tests were marked ignored. I also checked the changed document, engine and UI packages with Clippy and warnings denied.
+I checked the revised patches together on Windows x64 at `040be9a512`. The passing test counts by filter were geometry 353, kernel 2, document 67, drawing engine 1648, drawing UI 627. The opt-in thin-hatch run repeated 18 targeted tests. The listed runs had zero failures. These are local tests, including filtered suites. The long randomized hostile-input test was excluded from this combined run. Full workspace CI remains unverified.
 
 ## Apply and reproduce
 
@@ -26,13 +30,16 @@ git apply ../edge.patch
 cargo test --locked -p solidcraft-ui-egui --lib shift_click_a_sheet_sketch_for_a_section_then_cancel_or_choose_the_side
 cargo test --locked -p solidcraft-ui-egui --lib existing_section_line_uses_only_the_shown_pocket_edge_of_the_chosen_view
 cargo test --locked -p solidcraft-ui-egui --lib a_section_line_rejects_curves_and_short_strokes
+cargo test --locked -p solidcraft-ui-egui --lib -- a_short_sketch_stroke_cannot_hide_a_projected_edge_or_a_line_in_the_same_sketch
 ```
 
 To undo the isolated patch in this checkout use `git apply -R ../edge.patch`. The patch targets source code. Leave the installed application unchanged.
 
-SHA-256 `602ba2b768c7dbf6c01a11cb5331493ef5753f46fd68cec424d9e7ca81c8270c`
+SHA-256 `68751b5c7d79dbd3df04c0be37606b9cc9cc5239e7c3f8d4fa6e340d442b4cae`
 
 ## Evidence
+
+Screenshots and earlier desktop measurements describe the original submission. The review update is covered by the regression tests.
 
 ![Shift-click selects both endpoints](images/edge-1.png)
 

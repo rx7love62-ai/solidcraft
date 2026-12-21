@@ -51,6 +51,24 @@ index 95217f9bebd6da9c452f904c9b9cd5b122c573fe..ee74c10841e7186eca49a489bd945d38
          assert!(e.contains("its view isn't drawn"), "{p}: {e}");
      }
      assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+diff --git a/crates/engine/src/cmd/drawing_export.rs b/crates/engine/src/cmd/drawing_export.rs
+index fddce63fc4986ba436b8eb27b5dd8cf5bd7e9364..00be7a69a753520c27e384289d1d738a0b37bcc0 100644
+--- a/crates/engine/src/cmd/drawing_export.rs
++++ b/crates/engine/src/cmd/drawing_export.rs
+@@ -303,8 +303,11 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
+         }
+     }
+     let mut pictures = Vec::with_capacity(sheets.len());
+-    for &sheet in &sheets {
+-        pictures.push(SheetPictures::new(s, &d, sheet).map_err(|e| bad(CMD, e))?);
++    // DXF counts the pictures it omits. It needs neither their models nor their pixels.
++    if request.format != ExportFormat::Dxf {
++        for (&sheet, built) in sheets.iter().zip(&drawn) {
++            pictures.push(SheetPictures::for_scene(s, &d, sheet, built).map_err(|e| bad(CMD, e))?);
++        }
+     }
+     let mut scenes: Vec<Prepared> = Vec::with_capacity(drawn.len());
+     for built in &drawn {
 diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
 index 0a4457ace3f02cdf0bf07507d27a54172d422a25..664c063ca27e1074f1b6c5f7c46f09e9afeb5f3d 100644
 --- a/crates/engine/src/cmd/drawing_view.rs
@@ -203,32 +221,37 @@ index 6d7c9c1d822e8897b6e82879c3ccff2deb3e10fb..0d088ef11c8798ae619d1cc0faeba6ce
  
  /// A section view takes its letter as it is made, the next one free: A for the first, then B.
 diff --git a/crates/engine/src/drawing_picture.rs b/crates/engine/src/drawing_picture.rs
-index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..99af18c5d88da06f1263426427c826ec866a8a5a 100644
+index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..b0477e9155c4b0c63dcc6272fe5c46cdb11712ed 100644
 --- a/crates/engine/src/drawing_picture.rs
 +++ b/crates/engine/src/drawing_picture.rs
-@@ -17,10 +17,11 @@
+@@ -15,12 +15,13 @@
+ //! provider ([`crate::drawing_scene::step`]) and kept with their view's lines. The files and the page
+ //! find a view's pictures by one rule ([`view_pictures`]) and draw each the one way ([`PictureRows`]).
  
- use std::cell::{Cell, OnceCell};
+-use std::cell::{Cell, OnceCell};
++use std::cell::Cell;
  use std::collections::{BTreeMap, BTreeSet};
-+use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
  
  use cad_values::Vec2;
- use solidcraft_doc::drawing::Drawing;
+-use solidcraft_doc::drawing::Drawing;
 -use solidcraft_doc::ids;
++use solidcraft_doc::drawing::{Drawing, Updates};
 +use solidcraft_doc::{ModelState, ids};
  use solidcraft_geom::Aabb2;
  use solidcraft_geom::drawing_view::ViewFrame;
  use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
-@@ -30,7 +31,7 @@ use solidcraft_render::job::{
+@@ -30,7 +31,8 @@ use solidcraft_render::job::{
  };
  use solidcraft_render::{ProductScene, VisualStyle};
  
 -use crate::drawing_view::{DrawnView, ShownSet, Styles, Unmeasured};
-+use crate::drawing_view::{DrawnView, Shown, ShownSet, Styles, Unmeasured};
++use crate::drawing_scene::SheetScene;
++use crate::drawing_view::{Shown, ShownSet, Styles};
  use crate::params::bad;
  use crate::{Result, Session};
  
-@@ -76,7 +77,11 @@ pub fn pictures(display: VisualStyle, reference: VisualStyle, hides_model: bool,
+@@ -76,7 +78,11 @@ pub fn pictures(display: VisualStyle, reference: VisualStyle, hides_model: bool,
  
  /// [`pictures`] for the bodies `set` holds, in its order.
  pub fn view_parts(set: &ShownSet, styles: Styles) -> Vec<Vec<Part>> {
@@ -241,7 +264,7 @@ index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..99af18c5d88da06f1263426427c826ec
      pictures(styles.display, styles.reference, styles.reference_hides_model, &flags)
  }
  
-@@ -98,9 +103,8 @@ pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<C
+@@ -98,9 +104,8 @@ pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<C
  
  /// The bodies one picture draws, of those `chosen` holds with their `parts`: each by its place among
  /// the bodies the design places ([`crate::drawing_view::Shown::index`]), with its role.
@@ -252,18 +275,27 @@ index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..99af18c5d88da06f1263426427c826ec
          .iter()
          .zip(parts)
          .filter_map(|(body, part)| {
-@@ -123,35 +127,51 @@ fn ortho(frame: &ViewFrame) -> OrthoFrame {
+@@ -122,8 +127,18 @@ fn ortho(frame: &ViewFrame) -> OrthoFrame {
+     OrthoFrame { basis, scale: frame.scale().factor(), shift: frame.to_paper(basis.origin) }
  }
  
++/// The view-local frame and styles that drew the lines, together with a
++/// section's actual cut. A held drawing can differ from the live model.
++#[derive(Clone, Debug)]
++pub(crate) struct PictureSource {
++    pub(crate) view: u64,
++    pub(crate) frame: ViewFrame,
++    pub(crate) styles: Styles,
++    pub(crate) section: Option<Arc<ModelState>>,
++}
++
  /// One picture of a view: how it is placed, and the bodies it draws.
 -#[derive(Clone, Debug, PartialEq)]
 +#[derive(Clone, Debug)]
  pub(crate) struct ViewPicture {
-+    /// A section uses its cut state rather than the sheet's uncut product.
-+    pub(crate) section: Option<Arc<ProductScene>>,
      pub(crate) view: u64,
      pub(crate) frame: OrthoFrame,
-     /// The bodies it draws ([`drawn_bodies`]).
+@@ -131,28 +146,18 @@ pub(crate) struct ViewPicture {
      pub(crate) bodies: Vec<(usize, BodyRole)>,
  }
  
@@ -272,156 +304,307 @@ index 727c02148aa179e6dd71b92a6f5ef12afc5cd1f2..99af18c5d88da06f1263426427c826ec
 -/// the bodies it draws ([`drawn_bodies`]). None when it has nothing to measure, when it is a flat
 -/// pattern view or a section view (each draws only lines), or when its lines say why it isn't drawn
 -/// ([`crate::drawing_view::not_drawable_apart`]).
-+/// The pictures of one view, bottom first. The page keeps the cut and frame
-+/// that supplied its lines. A writer measures its own view in sheet coordinates.
- pub(crate) fn view_pictures(
-+    s: &Session,
-     shown: &std::result::Result<ShownSet, Unmeasured>,
-     id: u64,
-     view: &DrawnView,
-     centre: Vec2,
-+    retained: Option<(&ModelState, &[Shown], &ViewFrame)>,
- ) -> Result<Vec<(u64, ViewPicture)>> {
+-pub(crate) fn view_pictures(
+-    shown: &std::result::Result<ShownSet, Unmeasured>,
+-    id: u64,
+-    view: &DrawnView,
+-    centre: Vec2,
+-) -> Result<Vec<(u64, ViewPicture)>> {
 -    if shown.is_err() || view.flat.is_some() || view.cut.is_some() || crate::drawing_view::not_drawable_apart(view).is_some() {
-+    let styles = Styles::from(&view.view);
-+    if !(styles.display.is_shaded() || styles.reference.is_shaded())
-+        || view.flat.is_some()
-+        || view.breaks.is_some()
-+        || crate::drawing_view::not_cut_yet(view).is_some()
-+        || crate::drawing_view::not_drawable_apart(view).is_some()
-+    {
-         return Ok(Vec::new());
-     }
+-        return Ok(Vec::new());
+-    }
 -    let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
 -    let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
 -    let styles = Styles::from(&view.view);
 -    let pictures = view_parts(&chosen, styles);
-+    let measured;
-+    let (state, bodies, frame) = if let Some((state, bodies, frame)) = retained {
-+        (state, bodies, ortho(frame))
-+    } else {
-+        let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
-+        let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
-+        measured = chosen;
-+        (measured.state.as_ref(), measured.bodies.as_slice(), frame)
-+    };
-+    let pictures = body_parts(bodies, styles);
++/// The pictures of one view, bottom first. The page draws them centred
++/// on the view. The writer adds the same translation as the sheet's lines.
++pub(crate) fn view_pictures(from: &PictureSource, bodies: &[Shown], centre: Vec2) -> Vec<(u64, ViewPicture)> {
++    let mut frame = ortho(&from.frame);
++    frame.shift += centre;
++    let pictures = body_parts(bodies, from.styles);
      let count = pictures.len();
 -    let picture =
 -        |(i, parts): (usize, Vec<Part>)| (source(id, i, count), ViewPicture { view: id, frame, bodies: drawn_bodies(&chosen, parts, styles) });
-+    let section = if view.cut.is_some() && count > 0 { Some(Arc::new(crate::product_scene::extract_state(s, state, |_| true)?)) } else { None };
+-    Ok(pictures.into_iter().enumerate().map(picture).collect())
 +    let picture = |(i, parts): (usize, Vec<Part>)| {
-+        let bodies = drawn_bodies(bodies, parts, styles);
-+        (source(id, i, count), ViewPicture { view: id, frame, bodies, section: section.clone() })
++        let bodies = drawn_bodies(bodies, parts, from.styles);
++        (source(from.view, i, count), ViewPicture { view: from.view, frame, bodies })
 +    };
-     Ok(pictures.into_iter().enumerate().map(picture).collect())
++    pictures.into_iter().enumerate().map(picture).collect()
  }
  
-@@ -253,7 +273,7 @@ impl<'a> ViewPictures<'a> {
-         let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
-         let shown = crate::drawing_view::shown(s);
-         for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
+ /// What is said of a view whose shaded pictures cost more than `max_pixel_tests` pixel tests in all.
+@@ -233,13 +238,21 @@ impl PictureRows {
+     }
+ }
+ 
++/// A writer extracts a product once per model state, on the first request
++/// for pixels, sharing it across bands and views of the same state.
++struct PictureScene {
++    world: Arc<ModelState>,
++    original: Option<Arc<ModelState>>,
++    scene: OnceLock<std::result::Result<ProductScene, String>>,
++}
++
+ /// The pixels of the shaded views' pictures on one sheet, for the writers.
+ pub struct ViewPictures<'a> {
+     session: &'a Session,
+     /// Each picture, by its source.
+     pictures: BTreeMap<u64, ViewPicture>,
+-    /// Every body the design places, read the first time a writer asks.
+-    scene: OnceCell<std::result::Result<ProductScene, String>>,
++    /// The product that drew each view's lines, by view id.
++    scenes: BTreeMap<u64, Arc<PictureScene>>,
+     /// The pixel tests each view's requests have counted: a writer asks for a picture a band at a
+     /// time, and this is what bounds the whole view.
+     spent: BTreeMap<u64, Cell<u64>>,
+@@ -247,20 +260,49 @@ pub struct ViewPictures<'a> {
+ }
+ 
+ impl<'a> ViewPictures<'a> {
+-    /// The pictures of the views on sheet `sheet` of `d`, each placed as its lines are. With nothing
+-    /// to show, a view is a placeholder and has none.
++    /// The pictures of a sheet read on its own. Export already has its sheet
++    /// and passes it directly to [`Self::for_scene`].
+     pub fn new(s: &'a Session, d: &Drawing, sheet: u64) -> Result<ViewPictures<'a>> {
+-        let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
+-        let shown = crate::drawing_view::shown(s);
+-        for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
 -            for (source, picture) in view_pictures(&shown, id, &view, centre)? {
-+            for (source, picture) in view_pictures(s, &shown, id, &view, centre, None)? {
++        let built = if d.updates == Updates::Deferred {
++            crate::drawing_scene::as_shown(&mut s.scratch_as_shown(), d, sheet)?
++        } else {
++            crate::drawing_scene::build(s, d, sheet)?
++        };
++        Self::for_scene(s, d, &built)
++    }
++
++    /// Only use the accepted view's frame, styles, body choices and cut.
++    /// Measuring again can replace a held or cancelled cut with a different one.
++    pub(crate) fn for_scene(s: &'a Session, d: &Drawing, built: &SheetScene) -> Result<ViewPictures<'a>> {
++        let (mut pictures, mut spent, mut scenes) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
++        let mut whole: Option<Arc<PictureScene>> = None;
++        for (from, state, bodies) in built.picture_sources() {
++            let id = from.view;
++            let centre = d.view_centre(id).map_err(|e| bad(CMD, e.to_string()))?;
++            let make = |world: &Arc<ModelState>, original| Arc::new(PictureScene { world: world.clone(), original, scene: OnceLock::new() });
++            let scene = if let Some(cut) = &from.section {
++                make(cut, Some(state.clone()))
++            } else {
++                if whole.as_ref().is_some_and(|last| !Arc::ptr_eq(&last.world, state)) {
++                    whole = None;
++                }
++                whole.get_or_insert_with(|| make(state, None)).clone()
++            };
++            if scene.world.bodies.is_empty() {
++                return Err(bad(
++                    CMD,
++                    format!("view {}: its shaded model was released on close. Run drawing.update before exporting", ids::encode(id)),
++                ));
++            }
++            scenes.insert(id, scene);
++            for (source, picture) in view_pictures(from, bodies, centre) {
                  spent.entry(id).or_default();
                  if pictures.insert(source, picture).is_some() {
                      return Err(bad(CMD, format!("view {}: its picture's number is another's", ids::encode(id))));
-@@ -280,7 +300,10 @@ impl Pictures for ViewPictures<'_> {
+                 }
+             }
+         }
+-        Ok(ViewPictures { session: s, pictures, scene: OnceCell::new(), spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
++        Ok(ViewPictures { session: s, pictures, scenes, spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
+     }
+ 
+     /// Whether `source` is one of these pictures.
+@@ -279,8 +321,10 @@ impl Pictures for ViewPictures<'_> {
+     fn rows(&self, source: u64, grid: &PixelGrid, window: GridWindow) -> std::result::Result<Vec<u8>, String> {
          let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
          let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
-         let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
+-        let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
 -        let whole = self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
-+        let whole = match picture.section.as_deref() {
-+            Some(cut) => cut,
-+            None => self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?,
-+        };
++        let scene = self.scenes.get(&picture.view).ok_or_else(|| named("no model for its picture".into()))?;
++        let extract =
++            || crate::product_scene::extract_state(self.session, &scene.world, scene.original.as_deref(), |_| true).map_err(|e| e.to_string());
++        let whole = scene.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
          let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
          let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
          spent.set(spent.get().saturating_add(rows.pixel_tests()));
+diff --git a/crates/engine/src/drawing_pictures.rs b/crates/engine/src/drawing_pictures.rs
+index 9ae141c27c9ae6753b8fcf83fe91da8e4e755eb4..aed435c12c28fb42dea5b44ba07f24774d9bf347 100644
+--- a/crates/engine/src/drawing_pictures.rs
++++ b/crates/engine/src/drawing_pictures.rs
+@@ -160,6 +160,22 @@ impl<'a> SheetPictures<'a> {
+     pub fn new(s: &'a Session, d: &'a Drawing, sheet: u64) -> Result<SheetPictures<'a>, String> {
+         let images = Provider::new(d, sheet)?;
+         let views = ViewPictures::new(s, d, sheet).map_err(|e| e.to_string())?;
++        Self::combine(images, views)
++    }
++
++    /// Use the same accepted sheet for both linework and pixels.
++    pub(crate) fn for_scene(
++        s: &'a Session,
++        d: &'a Drawing,
++        sheet: u64,
++        built: &crate::drawing_scene::SheetScene,
++    ) -> Result<SheetPictures<'a>, String> {
++        let images = Provider::new(d, sheet)?;
++        let views = ViewPictures::for_scene(s, d, built).map_err(|e| e.to_string())?;
++        Self::combine(images, views)
++    }
++
++    fn combine(images: Provider<'a>, views: ViewPictures<'a>) -> Result<SheetPictures<'a>, String> {
+         if let Some(id) = images.places.keys().find(|id| views.has(**id)) {
+             return Err(format!("image {}: its number is a view's picture's", ids::encode(*id)));
+         }
 diff --git a/crates/engine/src/drawing_scene.rs b/crates/engine/src/drawing_scene.rs
-index b104113f19dee383dcc0ff9719895ddf294581df..7b673ea27b3647adcb8fdc6a7627af88d3dd7521 100644
+index b104113f19dee383dcc0ff9719895ddf294581df..95f103b1e3d9850d327b2586de26e9b11e8717d4 100644
 --- a/crates/engine/src/drawing_scene.rs
 +++ b/crates/engine/src/drawing_scene.rs
-@@ -1473,6 +1473,9 @@ impl Drawn {
+@@ -114,7 +114,7 @@ use solidcraft_sketch::PaperFonts;
+ use solidcraft_viewport::surface::OpaqueSurface;
+ 
+ use crate::drawing_dimension_paper::ViewShape;
+-use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
++use crate::drawing_picture::{PictureRows, PictureSource, over_budget, picture_items, view_parts, view_pictures};
+ use crate::drawing_table_paper::SheetTables;
+ use crate::drawing_view::{
+     CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
+@@ -458,6 +458,12 @@ impl SheetScene {
+     pub fn bodies_drawn(&self) -> impl Iterator<Item = (&Arc<ModelState>, &Shown)> {
+         self.drawn.iter().flat_map(|(state, owners)| owners.bodies.iter().map(move |shown| (state, shown)))
+     }
++
++    /// Only views whose pictures were accepted into this scene, with the model
++    /// and body choices that drew them, even while the drawing is deferred.
++    pub(crate) fn picture_sources(&self) -> impl Iterator<Item = (&PictureSource, &Arc<ModelState>, &[Shown])> {
++        self.drawn.iter().filter_map(|(state, owners)| Some((owners.picture.as_ref()?, state, owners.bodies.as_slice())))
++    }
+ }
+ 
+ /// Whether view `id` is one of `views` whose lines are in the scene.
+@@ -1471,8 +1477,10 @@ impl Drawn {
+ 
+ /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
  /// of it; nothing for a picture.
- #[derive(Debug)]
+-#[derive(Debug)]
++#[derive(Clone, Debug)]
  struct Owners {
-+    /// The bodies of a shaded section exactly as its lines saw them. Keep the state, not
-+    /// baked colours, so an appearance edit can refresh a picture without new lines.
-+    section_state: Option<Arc<ModelState>>,
++    /// Keep the geometry so an appearance edit can refresh the pixels without new lines.
++    picture: Option<PictureSource>,
      bodies: Vec<Shown>,
      items: Vec<Option<(usize, Source)>>,
  }
-@@ -1836,7 +1839,8 @@ fn draw(
+@@ -1797,6 +1805,8 @@ fn draw(
+             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
+             // entry for each.
+             let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
++            let picture =
++                (!under.is_empty()).then(|| PictureSource { view: id, frame, styles, section: view.cut.as_ref().map(|_| set.state.clone()) });
+             let drawn_hatch = match hatch_items(&hatched.bodies, view.line_group.value, window.as_ref()) {
+                 Ok((items, counts)) => {
+                     under.extend(items);
+@@ -1836,7 +1846,7 @@ fn draw(
              if group.records() > MAX_RECORDS {
                  return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
              }
 -            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
-+            let section_state = (view.cut.is_some() && (styles.display.is_shaded() || styles.reference.is_shaded())).then(|| set.state.clone());
-+            let owners = Some(Arc::new(Owners { section_state, bodies: set.into_owned().bodies, items }));
++            let owners = Some(Arc::new(Owners { picture, bodies: set.into_owned().bodies, items }));
              Drawn {
                  group: Some(Arc::new(group)),
                  status: Status::Drawn,
-@@ -5633,6 +5637,8 @@ struct PictureJob {
+@@ -5631,8 +5641,8 @@ fn draw_bands(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
+ struct PictureJob {
+     copy: Session,
      ticket: PictureTicket,
-     /// Its view as it resolved when drawn.
-     resolved: DrawnView,
-+    /// Shaded section lines and pixels must agree even when a part could not be cut.
-+    section: Option<(Arc<Owners>, ViewFrame)>,
+-    /// Its view as it resolved when drawn.
+-    resolved: DrawnView,
++    /// The body choices, frame and any cut that produced the lines.
++    owners: Arc<Owners>,
      /// Its grid on the page, or the grid it has none on and why.
      grid: std::result::Result<PixelGrid, (PixelGrid, String)>,
      scene: std::result::Result<Arc<ProductScene>, String>,
-@@ -5665,15 +5671,17 @@ impl PictureJob {
+@@ -5665,15 +5675,22 @@ impl PictureJob {
      /// Sets the picture up from the frame and the parts its lines were drawn by ([`view_pictures`],
      /// centred on the view), within its view's pixel-test limit.
      fn run(self) -> PictureDone {
 -        let PictureJob { copy, ticket, resolved, grid, scene, others, max_pixel_tests } = self;
-+        let PictureJob { copy, ticket, resolved, section, grid, scene, others, max_pixel_tests } = self;
++        let PictureJob { copy, ticket, owners, grid, scene, others, max_pixel_tests } = self;
          let started = grid.and_then(|grid| {
              let fail = |why: String| (grid, why);
              let scene = scene.map_err(fail)?;
-             let shown = crate::drawing_view::shown(&copy);
+-            let shown = crate::drawing_view::shown(&copy);
 -            let pictures = view_pictures(&shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
-+            let retained = section.as_ref().and_then(|(owners, frame)| Some((owners.section_state.as_deref()?, owners.bodies.as_slice(), frame)));
-+            let pictures = view_pictures(&copy, &shown, ticket.view, &resolved, Vec2::ZERO, retained).map_err(|e| fail(reason(e)))?;
++            let from = owners.picture.as_ref().ok_or_else(|| fail("its view no longer draws it".into()))?;
++            let pictures = view_pictures(from, &owners.bodies, Vec2::ZERO);
              let source = ticket.picture.source;
              let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
 -            let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
-+            let whole = wanted.section.as_deref().unwrap_or(&scene);
++            let cut = from
++                .section
++                .as_ref()
++                .map(|state| crate::product_scene::extract_state(&copy, state, Some(&ticket.state), |_| true))
++                .transpose()
++                .map_err(|e| fail(reason(e)))?;
++            let whole = cut.as_ref().unwrap_or(&scene);
 +            let mut rows = PictureRows::new(whole, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
              let tests = rows.pixel_tests();
              if others.saturating_add(tests) > max_pixel_tests {
                  return Err(fail(over_budget(max_pixel_tests)));
-@@ -5691,6 +5699,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
+@@ -5690,7 +5707,7 @@ impl PictureJob {
+ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<ModelState>) -> Option<PictureJob> {
      let (view, picture, from) = waiting;
      let entry = s.drawing_scenes.views.get(&view)?;
-     let resolved = entry.view.clone();
-+    let section = entry.drawn.owners.as_ref().filter(|owners| owners.section_state.is_some()).cloned().zip(entry.drawn.frame);
+-    let resolved = entry.view.clone();
++    let owners = entry.drawn.owners.clone()?;
      let others = entry.pixels.iter().filter(|(source, p)| **source != picture.source && p.current(&from)).map(|(_, p)| p.tests).sum();
      let max_pixel_tests = s.drawing_scenes.max_pixel_tests.unwrap_or(MAX_PICTURE_PIXEL_TESTS);
      let grid = page_grid(&picture, from.dpi).map_err(|why| (no_pixels(&picture), why));
-@@ -5698,7 +5707,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
+@@ -5698,7 +5715,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
      let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
      s.drawing_scenes.requested = Some(request);
      let ticket = PictureTicket { request, drawing: s.open_drawing?, revision: s.revision, state: state.clone(), view, picture, from };
 -    Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
-+    Some(PictureJob { copy: designed(s), ticket, resolved, section, grid, scene, others, max_pixel_tests })
++    Some(PictureJob { copy: designed(s), ticket, owners, grid, scene, others, max_pixel_tests })
  }
  
  /// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model,
+diff --git a/crates/engine/src/drawing_scene_kept.rs b/crates/engine/src/drawing_scene_kept.rs
+index 4824882e3ccae97feb2bd30439acc81b5adbeb84..eada3937b832764d60fc33287c704e94a27fd197 100644
+--- a/crates/engine/src/drawing_scene_kept.rs
++++ b/crates/engine/src/drawing_scene_kept.rs
+@@ -47,7 +47,18 @@ impl Kept {
+     /// Its sketches and fills, which hold no world state, are the caller's to add.
+     pub(super) fn closing(mut views: BTreeMap<u64, Entry>, mut dimensions: BTreeMap<u64, DimensionEntry>) -> Kept {
+         let gone: Arc<ModelState> = Arc::default();
+-        views.values_mut().for_each(|view| view.state = gone.clone());
++        for view in views.values_mut() {
++            view.state = gone.clone();
++            // Keep the last lines and pixels for a held drawing, but release the
++            // cut too. A source-key match cannot revive it: redraw both together.
++            if let Some(owners) = &mut view.drawn.owners
++                && owners.picture.as_ref().is_some_and(|source| source.section.is_some())
++                && let Some(source) = &mut Arc::make_mut(owners).picture
++            {
++                source.section = Some(gone.clone());
++                view.shows = None;
++            }
++        }
+         dimensions.values_mut().for_each(|dimension| dimension.state = gone.clone());
+         Kept { views, dimensions, ..Kept::default() }
+     }
 diff --git a/crates/engine/src/drawing_scene_tests.rs b/crates/engine/src/drawing_scene_tests.rs
-index 12e82e14d3e08c0b1a00d149a165c82751474c87..2ac82959b70f568262fb430a77d8cf62274598c3 100644
+index 12e82e14d3e08c0b1a00d149a165c82751474c87..e3dc7c56c7bad1e8a530e0b18f164543df2b91fd 100644
 --- a/crates/engine/src/drawing_scene_tests.rs
 +++ b/crates/engine/src/drawing_scene_tests.rs
 @@ -1140,6 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
      let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
      let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
      let owners = Owners {
-+        section_state: None,
++        picture: None,
          bodies: vec![shown],
          items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
      };
-@@ -9489,15 +9490,67 @@ fn a_shaded_views_picture_is_drawn_a_band_a_step_and_handed_on_whole() {
+@@ -9489,15 +9490,178 @@ fn a_shaded_views_picture_is_drawn_a_band_a_step_and_handed_on_whole() {
      assert!(!step(&mut s));
  }
  
@@ -478,6 +661,117 @@ index 12e82e14d3e08c0b1a00d149a165c82751474c87..2ac82959b70f568262fb430a77d8cf62
 +    }
 +}
 +
++/// The top face was picked at x=5. Both cuts remove that point and leave
++/// the original top only to the right of x=50. The cap keeps the body colour.
++#[test]
++fn a_shaded_section_keeps_the_colour_of_a_face_picked_in_the_removed_half() {
++    let mut s = Session::default();
++    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
++    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
++    run(&mut s, "appearance.assign", json!({"faces": [[5, 25, 20]], "color": "#e56d28"}));
++    run(&mut s, "drawing.create", json!({}));
++    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 200], "visual_style": "unlit_visible"});
++    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
++    let sheet = s.drawing("test").unwrap().sheets[0].id;
++    let mut cuts = Vec::new();
++    for (kind, points, x) in
++        [("half", json!([[-10, 10], [50, 10], [50, 30]]), 120), ("offset", json!([[-10, 10], [50, 10], [50, 30], [110, 30]]), 260)]
++    {
++        let line = json!({"kind": kind, "points": points, "arrows": "right"});
++        let made = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [x, 80]}}));
++        cuts.push((kind, ids::decode(made["view"].as_str().unwrap()).unwrap()));
++    }
++    let page = settled(&mut s, sheet);
++    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "svg"}));
++    for (kind, cut) in cuts {
++        let picture = picture_of(&page, cut);
++        let pixels = picture.rows.as_deref().unwrap();
++        let width = picture.grid.width as usize;
++        let at = |x| {
++            let i = (picture.grid.height as usize / 2 * width + x) * 4;
++            &pixels[i..i + 4]
++        };
++        let samples = [at(width / 4), at(3 * width / 4)];
++        assert!(samples.iter().any(|p| *p == [229, 109, 40, 255]), "{kind} lost its painted top: {samples:?}");
++        assert!(samples.iter().any(|p| *p == [37, 117, 214, 255]), "{kind} painted its cap: {samples:?}");
++        let png = shaded_svg_image(&export, cut);
++        let image = image::load_from_memory(&png).unwrap().into_rgba8();
++        assert_eq!(image.dimensions(), (picture.grid.width, picture.grid.height));
++        assert!(image.as_raw().as_slice() == pixels, "{kind} on the page and in the SVG");
++    }
++}
++
++/// The PNG a writer embedded under this view's lines.
++fn shaded_svg_image(export: &Value, view: u64) -> Vec<u8> {
++    let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
++    let group = export["svg"].as_str().unwrap().split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
++    let image = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap().0;
++    solidcraft_doc::canvas::base64_decode(image).unwrap()
++}
++
++fn shaded_section() -> (Session, u64, u64) {
++    let (mut s, sheet, front) = shaded_front([180.0, 200.0]);
++    let line = json!({"kind": "full", "points": [[-5, 10], [135, 10]], "arrows": "right"});
++    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [180, 80]}}));
++    let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(cut), "set": {"visual_style": "shaded_visible"}}));
++    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "visible"}}));
++    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
++    (s, sheet, cut)
++}
++
++/// The accepted section is 120 mm long. The checkpoint restores a shorter
++/// model while the drawing stays open. Its new cut must wait for update.
++#[test]
++fn a_deferred_shaded_section_exports_the_cut_that_supplied_its_lines() {
++    let (mut s, sheet, cut) = shaded_section();
++    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
++    let block = s.doc.features[0].id;
++    in_the_model(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"length": 120}}));
++    run(&mut s, "drawing.update", json!({}));
++    settled(&mut s, sheet);
++    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
++    let accepted = shaded_svg_image(&run(&mut s, "drawing.export", svg.clone()), cut);
++    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
++    assert!(settled(&mut s, sheet).stale.contains(&cut));
++    let mut copy = s.scratch_as_shown();
++    for source in [&mut copy, &mut s] {
++        let held = run(source, "drawing.export", svg.clone());
++        assert!(shaded_svg_image(&held, cut) == accepted, "the held lines and pixels belong to the same cut");
++    }
++    run(&mut s, "drawing.update", json!({}));
++    let updated = run(&mut s, "drawing.export", svg);
++    assert!(shaded_svg_image(&updated, cut) != accepted, "the updated section follows the shorter model");
++}
++
++/// Closing drops all cut geometry. Held lines remain exportable as DXF, but
++/// drawing their pixels requires a fresh cut even with the very same model.
++#[test]
++fn closing_a_shaded_section_releases_its_cut_and_requires_a_redraw_for_pixels() {
++    let (mut s, sheet, cut) = shaded_section();
++    let drawing = ids::encode(s.open_drawing.unwrap());
++    run(&mut s, "drawing.update", json!({}));
++    let before = settled(&mut s, sheet);
++    let last = picture_of(&before, cut).rows.clone().unwrap();
++    let owners = s.drawing_scenes.views[&cut].drawn.owners.as_ref().unwrap();
++    let state = Arc::downgrade(owners.picture.as_ref().unwrap().section.as_ref().unwrap());
++    run(&mut s, "drawing.close", json!({}));
++    assert!(state.upgrade().is_none(), "the closed drawing must release its section model");
++    run(&mut s, "drawing.open", json!({"drawing": drawing}));
++    let held = extract(&mut s, sheet).unwrap();
++    assert!(held.stale.contains(&cut) && picture_of(&held, cut).stale);
++    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
++    let why = s.execute("drawing.export", &svg).unwrap_err().to_string();
++    assert!(why.contains("drawing.update"), "{why}");
++    let dxf = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "dxf"}));
++    assert_eq!(dxf["report"]["pictures_left_out"], 1);
++    run(&mut s, "drawing.update", json!({}));
++    let current = settled(&mut s, sheet);
++    let picture = picture_of(&current, cut);
++    assert!(!picture.stale && picture.rows.as_deref() == Some(last.as_ref()));
++    assert!(!shaded_svg_image(&run(&mut s, "drawing.export", svg), cut).is_empty());
++}
++
 +/// A saved cut that keeps nothing still has no picture, on the page or in an export.
 +/// Its parent's picture is unaffected.
  #[test]
@@ -515,25 +809,86 @@ index ca20855fada839b1a899edd9e680b110db650e27..b647f7d10ca48c65312016a3327f2a6a
  
  /// Why section view `id` of `drawing` cuts nothing, if it doesn't (#19405): its cutting line, carried
 diff --git a/crates/engine/src/product_scene.rs b/crates/engine/src/product_scene.rs
-index e19ac150eb221d1e700863221c38c3738d7379b2..eef2848ba2fe63aeeb2a2d40aa88dcbd1d96028f 100644
+index e19ac150eb221d1e700863221c38c3738d7379b2..48bd292e137accc83c761cbb7016ed4fa5419d13 100644
 --- a/crates/engine/src/product_scene.rs
 +++ b/crates/engine/src/product_scene.rs
-@@ -22,6 +22,15 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
+@@ -1,6 +1,7 @@
+ //! Product extraction shares evaluated placement and appearance resolution, not viewport policy.
+ 
+-use solidcraft_doc::ModelBody;
++use solidcraft_doc::{ModelBody, ModelState};
++use solidcraft_kernel::history::FaceOrigin;
+ 
+ use crate::geom::Aabb3;
+ use crate::render::{FaceAppearance, ProductMesh, ProductScene};
+@@ -22,8 +23,55 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
          return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
      }
      let world = s.world_state()?;
-+    extract_state(s, &world, keep)
++    extract_state(s, &world, None, keep)
 +}
 +
-+/// A drawing section supplies its cut bodies in world order. Resolve their appearances
-+/// with exactly the same document and limits as the uncut product.
-+pub(crate) fn extract_state(s: &Session, world: &solidcraft_doc::ModelState, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
++/// A section keeps the original placement indices but a Boolean can split and
++/// renumber its faces. Resolve picks on the original, including points in the
++/// discarded half. Only faces traced back to the model inherit its overrides.
++fn face_looks(s: &Session, body: &ModelBody, original: Option<&ModelBody>) -> Vec<(usize, solidcraft_doc::appearance::Look)> {
++    let Some(original) = original.filter(|b| b.name == body.name) else {
++        return s.doc.face_colors(body);
++    };
++    if original.body.same(&body.body) {
++        return s.doc.face_colors(original);
++    }
++    let Some(history) = body.body.history().filter(|h| h.operands == 2) else {
++        return s.doc.face_colors(body);
++    };
++    let looks: std::collections::BTreeMap<_, _> = s.doc.face_colors(original).into_iter().collect();
++    if looks.is_empty() {
++        return Vec::new();
++    }
++    history
++        .faces
++        .iter()
++        .enumerate()
++        .filter_map(|(index, face)| {
++            let mut origins = face.origins.iter().filter_map(|origin| match origin {
++                FaceOrigin::Face { operand: 0, face } => Some(face),
++                _ => None,
++            });
++            let look = looks.get(origins.next()?)?;
++            // A merged face with incompatible looks has no single inherited colour.
++            origins.all(|from| looks.get(from) == Some(look)).then(|| (index, look.clone()))
++        })
++        .collect()
++}
++
++/// A drawing section supplies its cut bodies in world order and the original
++/// state they were cut from. All other products use their own face topology.
++pub(crate) fn extract_state(
++    s: &Session,
++    world: &ModelState,
++    original: Option<&ModelState>,
++    keep: impl Fn(&ModelBody) -> bool,
++) -> Result<ProductScene> {
 +    if s.model.is_stale() {
 +        return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
 +    }
      let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
-     for body in world.bodies.iter().filter(|b| keep(b)) {
+-    for body in world.bodies.iter().filter(|b| keep(b)) {
++    for (index, body) in world.bodies.iter().enumerate().filter(|(_, b)| keep(b)) {
          if scene.meshes.len() >= MAX_PRODUCT_BODIES {
+             return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
+         }
+@@ -31,9 +79,7 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
+         scene.bounds = scene.bounds.union(&mesh.bounds());
+         let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+         let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
+-        let faces = s
+-            .doc
+-            .face_colors(body)
++        let faces = face_looks(s, body, original.and_then(|state| state.bodies.get(index)))
+             .into_iter()
+             .map(|(face, look)| {
+                 Ok(FaceAppearance {
 diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
 index a21b89da23e8ab6a970a23edefef872f68539a3e..7c92f90d575359e812917e8a4138457155291b9c 100644
 --- a/crates/ui-egui/src/drawing_sheet_page_tests.rs

@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/src/drawing_sheet_page.rs b/crates/ui-egui/src/drawing_sheet_page.rs
-index 39791010da8001bb78642117edcd0e9d8ab4ab60..05c237b2834e12f99f84ddc864a9355a008d4ce7 100644
+index 39791010da8001bb78642117edcd0e9d8ab4ab60..c0365842566db7d12df951439ea0da822bf52984 100644
 --- a/crates/ui-egui/src/drawing_sheet_page.rs
 +++ b/crates/ui-egui/src/drawing_sheet_page.rs
 @@ -517,6 +517,9 @@ pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
@@ -12,19 +12,28 @@ index 39791010da8001bb78642117edcd0e9d8ab4ab60..05c237b2834e12f99f84ddc864a9355a
  }
  
  /// Clear the selected view or cancel its drag.
+@@ -785,7 +788,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
+     let mut box_free = true;
+     if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
+         with_sheet_camera(app, |app| {
+-            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
++            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
+             box_free = input.primary_nav.is_none() && input.mode.is_none();
+         });
+     } else {
 diff --git a/crates/ui-egui/src/drawing_sheet_page/view_tools.rs b/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
-index 1528a62fa701a10c81396f1f733499ed3cda2735..fcf1f641393371cf54d3a264e37ac8b99ad5be27 100644
+index 1528a62fa701a10c81396f1f733499ed3cda2735..5946d394533b44624f410f5a9b08e6ef048c1594 100644
 --- a/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
 +++ b/crates/ui-egui/src/drawing_sheet_page/view_tools.rs
 @@ -92,6 +92,13 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
      Some((view_at(objects, pointer, at)?, pointer))
  }
  
-+// A mapped left drag has the same precedence as the Pan and Zoom tools. Orbit
-+// can stay latched after leaving Design and must not suppress sheet edits.
++// As in navigation::handle, a latched tool takes precedence over a mapped left
++// drag. Orbit can stay latched after leaving Design and permits sheet edits.
 +fn camera_drag(app: &SolveApp) -> bool {
 +    use crate::viewport::NavMode;
-+    [app.viewport.nav, app.viewport.primary_nav].into_iter().any(|mode| matches!(mode, Some(NavMode::Pan | NavMode::Zoom)))
++    matches!(app.viewport.nav.or(app.viewport.primary_nav), Some(NavMode::Pan | NavMode::Zoom))
 +}
 +
  pub(super) fn owns_drag(
@@ -49,7 +58,7 @@ index 1528a62fa701a10c81396f1f733499ed3cda2735..fcf1f641393371cf54d3a264e37ac8b9
              state.drag = None;
              state.region = None;
 diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
-index a21b89da23e8ab6a970a23edefef872f68539a3e..179579813214540882fc7323143f5a8afea4b57e 100644
+index a21b89da23e8ab6a970a23edefef872f68539a3e..dc89dfe9d060d961d883b859487de6da8bc6c8ab 100644
 --- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
 +++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
 @@ -4718,6 +4718,87 @@ fn pan_moves_the_sheet_and_leaves_the_design_camera() {
@@ -140,20 +149,77 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..179579813214540882fc7323143f5a8a
  #[test]
  fn navigation_tools_do_not_drag_drawing_views() {
      let (mut h, front) = plate_sheet();
+@@ -4922,7 +5003,7 @@ fn navigation_stops_a_live_drawing_drag() {
+ /// still take ordinary drags, in one undo step, without moving either camera.
+ #[test]
+ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
+-    for kind in ["view", "dimension", "note", "group"] {
++    for (kind, binding) in [("view", None), ("dimension", None), ("note", None), ("group", None), ("view", Some("pan")), ("note", Some("zoom"))] {
+         let (mut h, from) = if kind == "view" {
+             let (mut h, front) = plate_sheet();
+             let from = view_edge(&mut h, &front);
+@@ -4944,6 +5025,9 @@ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
+         assert!(crate::drawing_workspace::active(&h.app));
+         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Orbit), "Orbit stayed latched after entering Drawing");
+         assert_eq!(h.app.session.selection, selected, "the drawing's selection, including its group, was restored");
++        if let Some(binding) = binding {
++            h.app.preferences.nav_button_map.insert("left".into(), binding.into());
++        }
+         let from = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(point);
+         let (doc, undo, cam, sheet_cam) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.cam, h.app.drawing_workspace.page.cam);
+         assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 32.0, "y1": from.y + 24.0, "steps": 8}))["ok"], true);
 diff --git a/crates/ui-egui/src/navigation.rs b/crates/ui-egui/src/navigation.rs
-index d2c069148030bdd37cec383b0f50128c6995c94c..945bc9f9f2192d2282ad4ac16dbb11fef36cc0ac 100644
+index d2c069148030bdd37cec383b0f50128c6995c94c..cf10188619c137afc35b6e5f03c0168c450dad61 100644
 --- a/crates/ui-egui/src/navigation.rs
 +++ b/crates/ui-egui/src/navigation.rs
-@@ -870,7 +870,7 @@ pub(crate) struct CameraInput {
+@@ -49,6 +49,18 @@ impl NavCaps {
+     }
+ }
+ 
++/// A flat dialog can be open over a drawing. Only the sheet itself remaps a middle orbit drag.
++pub(crate) enum NavCanvas {
++    View(NavCaps),
++    DrawingSheet,
++}
++
++impl From<NavCaps> for NavCanvas {
++    fn from(caps: NavCaps) -> Self {
++        Self::View(caps)
++    }
++}
++
+ /// Supplies the scroll phases browsers omit, before the shared navigation sees input.
+ pub struct WebWheelGestures {
+     last_scroll: Option<f64>,
+@@ -870,11 +882,11 @@ pub(crate) struct CameraInput {
  /// and orbit snapping. Every camera page calls this, so the mouse moves the camera the same way
  /// in every workspace (#1454). With `caps.pick` off nothing under the pointer is treated as
  /// selectable, so a press that would start a selection navigates as on empty space; with
 -/// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
+-pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
 +/// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
- pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
++pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
      remember_selection_pivot(app);
      consume_middle_paste(app, ui, rect, resp);
-@@ -1468,8 +1468,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
+-    let input = handle_input(app, ui, rect, resp, caps);
++    let input = handle_input(app, ui, rect, resp, canvas.into());
+     hold_perspective_distance(app);
+     input
+ }
+@@ -1010,7 +1022,11 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
+     }
+ }
+ 
+-fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
++fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: NavCanvas) -> CameraInput {
++    let (caps, sheet) = match canvas {
++        NavCanvas::View(caps) => (caps, false),
++        NavCanvas::DrawingSheet => (NavCaps { orbit: false, pick: false }, true),
++    };
+     // A framed Render image and its gray letterbox share input ownership, but
+     // camera deltas and anchors use the exact image projection's pixel scale.
+     let input_rect = rect;
+@@ -1468,8 +1484,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
      // FreeCAD's Blender style pans when the left and right buttons are dragged together. The
      // Blender preset binds neither button to pan, so add the chord only in arcball mode.
      let left_right_pan = app.preferences.arcball_orbit && app.preferences.nav == "blender" && right_drag && primary_down && !middle && dragging;
@@ -161,12 +227,27 @@ index d2c069148030bdd37cec383b0f50128c6995c94c..945bc9f9f2192d2282ad4ac16dbb11fe
 -    // Without orbit (a flat page), bindings that orbit do nothing.
 +    // A sheet cannot turn. Use its otherwise idle middle orbit drag to move the page.
 +    // Resolve the preset, modifiers and drag lock first, leaving chords, Zoom and Nothing intact.
-+    let sheet_pan = !caps.orbit
-+        && middle
-+        && chord.is_none()
-+        && button_mode == Some(NavMode::Orbit)
-+        && (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app));
++    let sheet_pan = sheet && middle && chord.is_none() && button_mode == Some(NavMode::Orbit);
 +    let button_mode = if left_right_pan || sheet_pan { Some(NavMode::Pan) } else { button_mode };
      let allowed = |m: NavMode| caps.orbit || m != NavMode::Orbit;
      let motion = match toggled_hover {
          Some(p) => modifier_motion(app, ui, ui.is_enabled(), Some(p), mods, picking),
+@@ -5219,6 +5237,8 @@ mod tests {
+             s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
+             let mut app = crate::SolveApp::new(s, crate::Services::default());
+             app.preferences.nav = preset.into();
++            // A flat dialog can receive camera input while a drawing tab is active.
++            app.ui.tab = "DRAWING LAYOUT".into();
+             app.viewport.spin = true;
+             let ctx = crate::fonts::test_context();
+             let mut time = 0.0;
+@@ -5255,6 +5275,9 @@ mod tests {
+                     frame(&mut app, mods, vec![Event::PointerButton { pos: at + vec2(48.0, 28.0), button, pressed: false, modifiers: mods }]);
+                     frame(&mut app, Modifiers::NONE, vec![]);
+                     assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "{preset}: {button:?} with {mods:?} turned a flat page");
++                    if preset == "solidworks" && button == PointerButton::Middle && mods == Modifiers::NONE {
++                        assert_eq!(app.cam.target, before.target, "a flat dialog does not inherit the sheet's middle pan");
++                    }
+                     panned |= app.cam.target != before.target;
+                 }
+             }

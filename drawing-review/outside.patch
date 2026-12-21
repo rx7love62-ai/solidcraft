@@ -183,7 +183,7 @@ index 39791010da8001bb78642117edcd0e9d8ab4ab60..753973775aee12812672ddc4612d39ec
              }
          }
 diff --git a/crates/ui-egui/src/drawing_sheet_page_tests.rs b/crates/ui-egui/src/drawing_sheet_page_tests.rs
-index a21b89da23e8ab6a970a23edefef872f68539a3e..1cc63411d1086b29af725aed2a65a2e85fa47f08 100644
+index a21b89da23e8ab6a970a23edefef872f68539a3e..c6bcb8595a9b51f206a0211e96440c429c0f61ff 100644
 --- a/crates/ui-egui/src/drawing_sheet_page_tests.rs
 +++ b/crates/ui-egui/src/drawing_sheet_page_tests.rs
 @@ -465,6 +465,48 @@ fn note_tool_places_text_on_the_active_sheet() {
@@ -235,8 +235,8 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..1cc63411d1086b29af725aed2a65a2e8
  #[test]
  fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explicit_clear() {
      use solidcraft_engine::geom::cell::HAlign;
-@@ -1667,6 +1709,27 @@ fn dimension_tool_places_a_view_edge_length() {
-     assert!((placed.offset_mm.abs() - 12.0).abs() < 0.75, "offset was {} mm", placed.offset_mm);
+@@ -1646,6 +1688,27 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
+     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
  }
  
 +#[test]
@@ -260,9 +260,9 @@ index a21b89da23e8ab6a970a23edefef872f68539a3e..1cc63411d1086b29af725aed2a65a2e8
 +    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
 +}
 +
- /// The plate's sheet with a hole 12 across through the plate's middle, seen face on in the front
- /// view: on paper (1:2, centred at 140, 180) the plate's bottom edge is y = 175, its top y = 185, its
- /// left side x = 115 and the hole a circle of radius 3 about (140, 180). The Dimension tool is on.
+ #[test]
+ fn dimension_tool_places_a_view_edge_length() {
+     let (mut h, front) = plate_sheet();
 @@ -6622,7 +6685,7 @@ fn a_pictures_own_clip_reaches_its_mark() {
          let marks = Marks::of(&scene, 1, 0.01);
          let all: Vec<&Mark> = marks.iter().collect();
