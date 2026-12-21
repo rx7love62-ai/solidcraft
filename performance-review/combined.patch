@@ -1,3 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 37f2e67ff2f14e26f608e886613f36d06523462d..86b934320454451a11f55afcbc63e661d23a817f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7252,6 +7252,7 @@ dependencies = [
+  "gethostname",
+  "gltf",
+  "log",
++ "memchr",
+  "pdf-writer",
+  "pgp",
+  "png",
 diff --git a/crates/engine/src/cmd/drawing_view.rs b/crates/engine/src/cmd/drawing_view.rs
 index 0a4457ace3f02cdf0bf07507d27a54172d422a25..29d80df46fd7de1f051ded64fe60474f35eb088f 100644
 --- a/crates/engine/src/cmd/drawing_view.rs
@@ -1435,3 +1447,261 @@ index fb8b4ebf620d77859615f32a5dec2fa95a1e0969..e798b1a75ec9a0fce131c5a7cdd9de13
          assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
          let mut moved = box_mesh();
          moved.positions[6].z += 0.5;
+diff --git a/crates/io/Cargo.toml b/crates/io/Cargo.toml
+index 4ec44ca0df62d5836c6b069a686c530518499e7d..a155096611fc7fa362fd3d3ceb52ac722b1b1728 100644
+--- a/crates/io/Cargo.toml
++++ b/crates/io/Cargo.toml
+@@ -57,6 +57,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
+ sha2 = { workspace = true }
+ chardetng = { workspace = true }
+ encoding_rs = { workspace = true }
++# Runtime-dispatched delimiter search for the STEP text reader.
++memchr = { version = "2" }
+ # FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
+ solidcraft-cadmpeg = { workspace = true }
+ # Sheet PNGs (src/paper/png.rs).
+diff --git a/crates/io/src/lib.rs b/crates/io/src/lib.rs
+index bb51c3c01dcbc5c93962fa7951da6e13878fde84..c50afc0289f0f5cdfeb16ed0c539baa65d2accdf 100644
+--- a/crates/io/src/lib.rs
++++ b/crates/io/src/lib.rs
+@@ -699,22 +699,23 @@ fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+ fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+     let mut rest = bytes;
+     std::iter::from_fn(move || {
+-        let find =
+-            |from: usize, pattern: &[u8]| rest.get(from..)?.windows(pattern.len()).position(|w| w == pattern).map(|at| from + at + pattern.len());
+         let end = match rest {
+             [] => return None,
+             [b'\'', ..] => {
+                 let mut at = 1;
+                 loop {
+-                    match find(at, b"'") {
++                    match rest.get(at..).and_then(|s| memchr::memchr(b'\'', s)).map(|i| at + i + 1) {
+                         Some(next) if rest.get(next) == Some(&b'\'') => at = next + 1,
+                         Some(next) => break next,
+                         None => break rest.len(),
+                     }
+                 }
+             }
+-            [b'/', b'*', ..] => find(2, b"*/").unwrap_or(rest.len()),
+-            _ => (1..rest.len()).find(|&at| rest.get(at) == Some(&b'\'') || rest.get(at..at + 2) == Some(b"/*")).unwrap_or(rest.len()),
++            [b'/', b'*', ..] => rest.get(2..).and_then(|s| memchr::memmem::find(s, b"*/")).map_or(rest.len(), |i| i + 4),
++            // Look for the next string or comment in one scan. A slash alone is ordinary text.
++            _ => memchr::memchr2_iter(b'\'', b'/', rest)
++                .find(|&i| i != 0 && (rest.get(i) == Some(&b'\'') || rest.get(i + 1) == Some(&b'*')))
++                .unwrap_or(rest.len()),
+         };
+         let (piece, after) = rest.split_at_checked(end).unwrap_or((rest, &[]));
+         rest = after;
+@@ -3725,6 +3726,15 @@ mod tests {
+         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
+     }
+ 
++    #[test]
++    fn step_text_scans_across_slashes_doubled_quotes_and_unclosed_comments() {
++        let bytes: &[u8] = b"/a//b/'i''j'/* '/' *//z/*open'";
++        let pieces: Vec<_> = step_pieces(bytes).collect();
++        assert_eq!(pieces, [&b"/a//b/"[..], b"'i''j'", b"/* '/' */", b"/z", b"/*open'"]);
++        let long = [b"01234567".repeat(256).as_slice(), b"/", b"''", b"/*", b"/"].concat();
++        assert_eq!(step_pieces(&long).map(<[u8]>::len).collect::<Vec<_>>(), [2049, 2, 3]);
++    }
++
+     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
+     /// with a note naming it; when every body asked for is a mesh, the refusal names them.
+     #[test]
+diff --git a/crates/kernel-solidcore/src/step_in/mod.rs b/crates/kernel-solidcore/src/step_in/mod.rs
+index bfbed4956bc26a3bb41d3b41814b8a1f0bbe71ee..bd95353750417060f99e8f97836c573877b259e5 100644
+--- a/crates/kernel-solidcore/src/step_in/mod.rs
++++ b/crates/kernel-solidcore/src/step_in/mod.rs
+@@ -536,8 +536,11 @@ impl Reader {
+     }
+ 
+     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
+-    /// items for progress.
+-    fn index(&mut self) {
++    /// items for progress. Return the product definitions in id order and whether any
++    /// record can link material or validation data to a representation.
++    fn index(&mut self) -> (Vec<u64>, bool) {
++        let mut products = Vec::new();
++        let mut has_property_link = false;
+         let ex = self.ex.clone();
+         let ex = &*ex;
+         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
+@@ -556,6 +559,10 @@ impl Reader {
+         let mut solid_items = 0;
+         // The entity map is ordered by id: one walk visits each entity once, in id order.
+         for (&id, e) in &ex.entities {
++            // Both property readers look through all records of a complex instance.
++            if !has_property_link && e.is_complex() && e.has("PROPERTY_DEFINITION_REPRESENTATION") {
++                has_property_link = true;
++            }
+             if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+                 solid_items += 1;
+             }
+@@ -569,6 +576,7 @@ impl Reader {
+             let p = e.params();
+             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+             match e.name() {
++                "PRODUCT_DEFINITION" => products.push(id),
+                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
+                     if let Some(d) = rf(2) {
+                         pds.insert(id, d);
+@@ -582,6 +590,7 @@ impl Reader {
+                     }
+                 }
+                 "PROPERTY_DEFINITION_REPRESENTATION" => {
++                    has_property_link = true;
+                     if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
+                         property_reps.insert(property, representation);
+                     }
+@@ -775,6 +784,7 @@ impl Reader {
+                 self.once = once;
+             }
+         }
++        (products, has_property_link)
+     }
+ 
+     /// First colour reachable from a style list (bounded search).
+@@ -2460,19 +2470,18 @@ impl LiveReading {
+         };
+         let mut rd = Reader::new(ex.clone(), workers);
+         rd.watch = watch.clone();
+-        solidcraft_profile::scope("import", "step.index", || rd.index());
+-        // The figures the file states for its parts are about whole parts: a read of one body
+-        // occurrence does not check them.
+-        if body_index.is_none() {
+-            rd.stated = solidcore_step::validation::read(&ex);
++        let (mut roots, has_property_link) = solidcraft_profile::scope("import", "step.index", || rd.index());
++        if has_property_link {
++            // Stated figures refer to whole parts. A read of one occurrence does not check them.
++            if body_index.is_none() {
++                rd.stated = solidcore_step::validation::read(&ex);
++            }
++            rd.read_materials();
+         }
+-        rd.read_materials();
+         // Roots: product definitions that are nobody's component.
+         let child_pds: HashSet<u64> =
+             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
+-        let mut roots: Vec<u64> =
+-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
+-        roots.sort();
++        roots.retain(|id| !child_pds.contains(id));
+         let templates = rd.mapped_template_products(&roots);
+         let identity = IDENTITY;
+         let mut tree = Vec::new();
+diff --git a/crates/kernel-solidcore/src/step_in/tests.rs b/crates/kernel-solidcore/src/step_in/tests.rs
+index 51ec2faee40747cbc7db6ff44bc1ce052b599e3f..f3fc9c5ebcfb836c1ce0cb82d15db0c37c80ff95 100644
+--- a/crates/kernel-solidcore/src/step_in/tests.rs
++++ b/crates/kernel-solidcore/src/step_in/tests.rs
+@@ -7471,6 +7471,22 @@ fn a_parts_material_reaches_a_solid_it_maps() {
+            #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
+         + &material_property(700, "#50", "Steel", "7850.");
+     assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
++    // The link can be a later record of a complex entity. The index must still
++    // schedule the material reader even if no simple link exists.
++    let complex = mapped
++        .lines()
++        .map(|line| {
++            if line.contains("=PROPERTY_DEFINITION_REPRESENTATION(") {
++                line.replace("=PROPERTY_DEFINITION_REPRESENTATION(", "=(REPRESENTATION_ITEM('')PROPERTY_DEFINITION_REPRESENTATION(")
++                    .replace(");", "));")
++            } else {
++                line.to_string()
++            }
++        })
++        .collect::<Vec<_>>()
++        .join("\n");
++    assert_ne!(mapped.trim(), complex);
++    assert_eq!(cube_with(&complex), vec![(101, file("Steel", 7.85))]);
+ }
+ 
+ /// Two parts whose shapes are the one representation of the cube, each with a material of its own
+diff --git a/solidcore/crates/solidcore-record/src/step/p21.rs b/solidcore/crates/solidcore-record/src/step/p21.rs
+index c856ef057da93e53b0fc76edb5339e78434d667c..d6f546f22b4cc36c43bc613ff1badab98edfb7b8 100644
+--- a/solidcore/crates/solidcore-record/src/step/p21.rs
++++ b/solidcore/crates/solidcore-record/src/step/p21.rs
+@@ -577,7 +577,9 @@ impl Lexer<'_> {
+     }
+     fn number(&mut self) -> Result<Param, Error> {
+         let st = self.i;
++        let mut real = false;
+         while let Some(c) = self.peek() {
++            real |= matches!(c, b'.' | b'E' | b'e');
+             if c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'E' | b'e') {
+                 self.i += 1;
+             } else {
+@@ -585,13 +587,7 @@ impl Lexer<'_> {
+             }
+         }
+         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
+-        // Part 21 numbers start with a digit after the sign; a lone `.` or `+.` (or `-.E3`)
+-        // would otherwise become 0.0 through the `1.` fix-up below.
+-        let mantissa = t.split(['E', 'e']).next().unwrap_or("");
+-        if !mantissa.bytes().any(|c| c.is_ascii_digit()) {
+-            return self.fail(&format!("bad number `{t}`"));
+-        }
+-        if !t.contains(['.', 'E', 'e']) {
++        if !real {
+             return match t.parse::<i64>() {
+                 Ok(i) => Ok(Param::Int(i)),
+                 // An integer is a count or an index: one beyond i64 is refused, not rounded
+@@ -607,14 +603,9 @@ impl Lexer<'_> {
+                 Err(_) => self.fail(&format!("bad number `{t}`")),
+             };
+         }
+-        // STEP allows `1.` and `1.E-3`.
+-        let fixed = t.replace(".E", ".0E").replace(".e", ".0e");
+-        let fixed = if fixed.ends_with('.') {
+-            format!("{fixed}0")
+-        } else {
+-            fixed
+-        };
+-        match fixed.parse::<f64>() {
++        // Rust accepts the Part 21 forms 1. and 1.E-3 directly. Keep integers on the
++        // checked i64 path above, including the overflow diagnostic.
++        match t.parse::<f64>() {
+             Ok(x) => Ok(Param::Real(x)),
+             Err(_) => self.fail(&format!("bad number `{t}`")),
+         }
+@@ -837,6 +828,10 @@ const SHORT_NAMES: [(&str, &str); 36] = [
+ 
+ /// An entity name as its long form where it is one of [`SHORT_NAMES`].
+ fn long_name(name: String) -> String {
++    // Full names dominate CAD exports. Only the short forms in the table need a lookup.
++    if !(4..=6).contains(&name.len()) {
++        return name;
++    }
+     match SHORT_NAMES.iter().find(|(short, _)| *short == name) {
+         Some((_, long)) => (*long).to_string(),
+         None => name,
+@@ -1443,8 +1438,29 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
+         assert!(e.contains(&format!("line {}", n + 3)), "{e}");
+     }
+ 
++    #[test]
++    fn step_reals_keep_signed_zero_and_integers_keep_their_range() {
++        let ex = parse(&data("#1=A(1.,1.E-3,+2.e2,-0.,1E+2,17);")).unwrap();
++        let p = ex.get(1).unwrap().params();
++        assert_eq!(p.first(), Some(&Param::Real(1.0)));
++        assert_eq!(p.get(1), Some(&Param::Real(0.001)));
++        assert_eq!(p.get(2), Some(&Param::Real(200.0)));
++        assert_eq!(
++            p.get(3).and_then(Param::as_f64).unwrap().to_bits(),
++            (-0.0f64).to_bits()
++        );
++        assert_eq!(p.get(4), Some(&Param::Real(100.0)));
++        assert_eq!(p.get(5), Some(&Param::Int(17)));
++        for broken in ["+.", "-.E3", "1.e", "1E+-2", "9223372036854775808"] {
++            assert!(parse(&data(&format!("#1=A({broken});"))).is_err());
++        }
++    }
++
+     #[test]
+     fn short_entity_names_read_as_their_long_names() {
++        for (short, long) in SHORT_NAMES {
++            assert_eq!(long_name(short.to_string()), long);
++        }
+         let ex = parse(&data(
+             "#1=CRTPNT('',(0.,1.,2.));#2=PLYLP('',(#1));#3=SOME_SHRT('');#4=VRTPNT('',#1);#5=FCBND('',#2,.T.);",
+         ))
