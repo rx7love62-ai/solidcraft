@@ -108,7 +108,35 @@ impl GapCurve {
 /// parameters as the kernel's plane takes them.
 pub struct GapFace(FaceSurface);
 
+const GAP_CALL: &str = "curve_gap::GapFace::same_parameter_gap";
+
+/// One independent request for [`GapFace::same_parameter_gap`].
+pub struct GapQuery<'a> {
+    /// The edge's curve, in the parameterisation of `interval`.
+    pub curve: &'a Record,
+    /// The increasing interval on the edge.
+    pub interval: [f64; 2],
+    /// The matching trim on the face.
+    pub pcurve: &'a Curve2,
+    /// Resolution of the bound.
+    pub floor: f64,
+    /// The two cutoffs `[enough, over]`.
+    pub limits: [f64; 2],
+}
+
 impl GapFace {
+    /// Try the same gap proofs in parallel, returning their answers in input order.
+    /// [`None`] requests the ordinary serial calls, including on an error or cancellation.
+    /// The caller must use this only for independent inputs and check for cancellation
+    /// before consuming each answer. The face and both curves are borrowed throughout.
+    #[must_use]
+    pub fn try_same_parameter_gaps(&self, items: Vec<GapQuery<'_>>) -> Option<Vec<Option<f64>>> {
+        // Part import can already be parallel. Bound the extra workers for one face.
+        crate::session::prefetch_calls(GAP_CALL, items, 6, |q| {
+            self.same_parameter_gap(q.curve, q.interval, q.pcurve, q.floor, q.limits)
+        })
+    }
+
     /// `surface` with no NURBS form, over `domain` (the face's parameter box in `surface`'s
     /// parameters), as the record's face evaluates; `None` where the kernel does not take the
     /// record's pcurves as the face's trims (an analytic label, whose trims it builds from the
@@ -188,7 +216,7 @@ impl GapFace {
         }
         let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
         let trim = solidcore_convert::curve2(pcurve);
-        run("curve_gap::GapFace::same_parameter_gap", |k| {
+        run(GAP_CALL, |k| {
             let edge = match from_parameters(k, &record, interval) {
                 Ok(edge) => edge,
                 Err(SolidError::InvalidInput { .. }) => return Ok(None),

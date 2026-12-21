@@ -2498,6 +2498,8 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
     }
     let heals = checks::Heals {
         as_read: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        early: None,
         instances: placements.iter().map(|m| (7, *m)).collect(),
         paints: checks::Paints::default(),
         uses: [(7, placements.len())].into_iter().collect(),
@@ -3425,6 +3427,145 @@ fn finishing_a_partly_read_assembly_reuses_its_placed_parts() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn step_check_ahead_can_start_a_source_heal_before_publication() {
+    let text = with_scaled_instance(&lifted_bezier_block(2e-3), (10.0, 10.0, 10.0));
+    let mut reading = StepReading::with_workers(&text, 4).unwrap();
+    let rd = &mut reading.rd;
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    let early = queue.check_ahead(true).unwrap();
+    queue.fill(rd);
+    assert_eq!(queue.pending_len(), 1, "the file places one part twice");
+    assert!(queue.complete_for_test(&rd.ex));
+    assert!(queue.run_idle_check_for_test());
+    assert_eq!(early.pending_len(), 1, "the failed source is already being handled");
+    assert!(rd.bodies.is_empty() && rd.check_jobs.is_empty(), "the reader has not published any part");
+    assert!(rd.convert_window(false, Some(&mut queue)));
+    assert_eq!(rd.check_jobs.len(), 2);
+    assert!(crate::validation::known_check(&rd.check_jobs[0].body).is_some());
+    queue.fill(rd);
+    assert!(queue.run_idle_check_for_test(), "the other placement class still gets its own check");
+    assert!(!queue.run_idle_check_for_test(), "publication did not submit the first check twice");
+    assert_eq!(early.pending_len(), 1, "both placement classes have the same source");
+    let jobs = std::mem::take(&mut rd.check_jobs);
+    let heals = checks::Heals {
+        early: Some(early.clone()),
+        instances: std::mem::take(&mut rd.instances),
+        uses: std::mem::take(&mut rd.uses),
+        ..Default::default()
+    };
+    let checks = ImportChecks::start(jobs, heals, 4, None);
+    let found = checks.wait().expect("the prepared read ended");
+    let serial = step_import_with_workers(&text, 1).unwrap();
+    let warnings: Vec<_> = serial.report.issues.iter().filter(|issue| issue.kind == IssueKind::NeedsRepair).map(|issue| &issue.detail).collect();
+    assert_eq!(found.iter().filter(|issue| issue.kind == IssueKind::NeedsRepair).map(|issue| &issue.detail).collect::<Vec<_>>(), warnings);
+    assert_eq!(early.pending_len(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_ignores_ineligible_prepared_placements() {
+    let text = lifted_bezier_block(2e-3);
+    for case in 0..4 {
+        let mut reading = StepReading::with_workers(&text, 4).unwrap();
+        let rd = &mut reading.rd;
+        let mut queue = parallel::Queue::test_queue(4, 0);
+        match case {
+            0 => {}                                           // A shared read does not opt in.
+            1 => assert!(queue.check_ahead(false).is_none()), // No source heals.
+            2 => {
+                rd.check_parts = false;
+                assert!(queue.check_ahead(true).is_some());
+            }
+            _ => {
+                let first = &rd.plan[0];
+                rd.modelling_checked.insert((first.item, check_class(&rd.batches[first.batch].m)));
+                assert!(queue.check_ahead(true).is_some());
+            }
+        }
+        queue.fill(rd);
+        assert!(queue.complete_for_test(&rd.ex));
+        assert!(!queue.run_idle_check_for_test(), "case {case}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_stopped_before_publication_keeps_the_normal_check() {
+    let text = lifted_bezier_block(2e-3);
+    let mut reading = StepReading::with_workers(&text, 4).unwrap();
+    let rd = &mut reading.rd;
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    let early = queue.check_ahead(true).unwrap();
+    queue.fill(rd);
+    assert!(queue.complete_for_test(&rd.ex));
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| queue.run_idle_check_for_test()));
+    assert_eq!(early.pending_len(), 0);
+    assert!(rd.convert_window(false, Some(&mut queue)));
+    assert!(crate::validation::known_check(&rd.check_jobs[0].body).is_none());
+    assert!(matches!(checks::check(&rd.check_jobs[0]), checks::Outcome::NeedsRepair(_)));
+    assert_eq!(reading.finish().unwrap().warnings, step_import_with_workers(&text, 1).unwrap().warnings);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_preserves_the_placed_failure_and_later_counts() {
+    let text = lifted_bezier_block(2e-3);
+    let mut reading = StepReading::with_workers(&text, 3).unwrap();
+    assert!(reading.step());
+    let rd = &mut reading.rd;
+    assert_eq!(rd.check_jobs.len(), 1);
+    let body = rd.check_jobs[0].body.clone();
+    assert!(crate::validation::known_check(&body).is_none());
+    let offered = || {
+        let mut queue = parallel::Queue::test_queue(3, rd.plan.len());
+        queue.fill(rd);
+        assert!(!queue.run_idle_check_for_test(), "an unconfigured queue cannot check ahead");
+        assert!(queue.check_ahead(false).is_none());
+        queue.fill(rd);
+        queue.fill(rd);
+        queue
+    };
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let queue = offered();
+    assert!(stop.within(|| queue.run_idle_check_for_test()));
+    assert!(crate::validation::known_check(&body).is_none(), "a stopped check leaves nothing known");
+    let queue = offered();
+    assert!(queue.run_idle_check_for_test());
+    assert!(!queue.run_idle_check_for_test(), "each check job is offered once");
+    assert!(!crate::validation::known_check(&body).unwrap().is_valid(), "the complete failure is shared with the job");
+    rd.check_jobs[0].times = 3;
+    let jobs = std::mem::take(&mut rd.check_jobs);
+    let checks = ImportChecks::start(jobs, checks::Heals { as_read: true, ..Default::default() }, 2, None);
+    let found = checks.wait().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].times, 3);
+    assert!(found[0].detail.ends_with(" (×3)"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_is_bounded_and_yields_to_conversion() {
+    let text = boxes_step(1, "check reserve");
+    let mut reading = StepReading::with_workers(&text, 3).unwrap();
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let rd = &mut reading.rd;
+    rd.check_jobs = (0..MAX_WINDOW + 3).map(|i| check_job(&body, &i.to_string(), 1)).collect();
+    let mut queue = parallel::Queue::test_queue(3, 0);
+    assert!(queue.check_ahead(false).is_none());
+    queue.fill(rd);
+    assert_eq!(queue.pending_len(), 1);
+    assert!(!queue.run_idle_check_for_test(), "conversion has priority");
+    let mut queue = parallel::Queue::test_queue(3, rd.plan.len());
+    assert!(queue.check_ahead(false).is_none());
+    queue.fill(rd);
+    assert_eq!((0..MAX_WINDOW + 3).filter(|_| queue.run_idle_check_for_test()).count(), MAX_WINDOW);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn ready_step_parts_and_work_ahead_fit_in_two_windows() {
     let text = boxes_step(3 * MAX_WINDOW, "work ahead");
     let mut reading = StepReading::with_workers(&text, 2).unwrap();
@@ -3755,6 +3896,7 @@ fn later_instances_show_the_first_instances_mesh_placed() {
     let (first, second) = (&imp.bodies[0].body, &imp.bodies[1].body);
     // The first instance shows the shared mesh as well (meshing its own would mesh the part twice).
     let (Some(a), Some(b)) = (first.display_of.as_deref(), second.display_of.as_deref()) else { panic!("both instances share a display") };
+    assert!(std::sync::Arc::ptr_eq(first.face_sources.as_ref().unwrap(), second.face_sources.as_ref().unwrap()));
     assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
     let a = first.mesh(&crate::MeshTolerance { chord: 0.01, angle: Some(crate::DISPLAY_ANGLE) }).unwrap();
     let b = second.mesh(&crate::MeshTolerance { chord: 0.01, angle: Some(crate::DISPLAY_ANGLE) }).unwrap();
@@ -6739,6 +6881,61 @@ fn a_face_no_shell_lists_is_a_one_face_sheet() {
     assert_eq!(imp.bodies[0].body.face_count(), 1, "{:?}", imp.warnings);
 }
 
+/// A successful conversion exports the SMLib body once. Check both the canonical record
+/// and the source face labels against the original, separate numbering probe.
+#[test]
+fn step_body_uses_one_export_for_numbering_and_geometry() {
+    use solidcraft_smlib::trace::{Event, Run};
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap();
+    let mut record = block.record().clone();
+    let origins: Vec<_> = (0..record.faces.len()).map(|i| 700 + i as u64).collect();
+    for permute in [false, true] {
+        if permute {
+            record.faces.swap(0, 1);
+            for shell in &mut record.shells {
+                if let solidcore_record::brep::Shell::Faces { faces, .. } = shell {
+                    for face in faces.iter_mut().filter(|f| f.face < 2) {
+                        face.face ^= 1;
+                    }
+                }
+            }
+        }
+        if permute {
+            // Permuting a canonical record makes the input invalid. Both paths must
+            // reject it before any face numbers can be reused.
+            let rejected = crate::native::smlib_record_ordered(&record).err().unwrap().to_string();
+            assert!(rejected.contains("faces out of canonical order"), "{rejected}");
+            let failure = parallel::record_part(&record, &origins, false).err().unwrap();
+            assert!(failure.msg.contains("faces out of canonical order"), "{}", failure.msg);
+            continue;
+        }
+        let (old, numbering) = crate::native::smlib_record_ordered(&record).unwrap();
+        let (canonical, order, _, report) = old.to_native_prepared().unwrap();
+        let original = numbering.unwrap_or_default();
+        let mut expected = vec![0; origins.len()];
+        for i in 0..origins.len() {
+            let dest = order.faces.get(i).copied().unwrap_or(i);
+            expected[dest] = origins[original.faces.get(i).copied().unwrap_or(i)];
+        }
+
+        let trace = Run::new();
+        let part = trace.within(|| parallel::record_part(&record, &origins, false)).map_err(|e| e.msg).unwrap();
+        assert_eq!(trace.take().iter().filter(|e| matches!(e, Event::Export { .. })).count(), 1);
+        assert_eq!(part.body.record(), &canonical);
+        assert_eq!(part.face_origin, expected);
+        assert_eq!(part.split_edges, report.split_edges);
+    }
+}
+
+#[test]
+fn step_body_retries_only_a_failed_numbering_probe() {
+    let mut attempts = [Err("probe"), Ok(17)].into_iter();
+    assert_eq!(parallel::export_for_step(|| attempts.next().unwrap()), Ok((17, false)));
+    let mut refused = [Err::<(), _>("probe"), Err("body")].into_iter();
+    assert_eq!(parallel::export_for_step(|| refused.next().unwrap()), Err("body"));
+}
+
 /// SMLib's refusal of a face by its index in the record (NIST CTC 02's face whose NURBS form is
 /// not its analytic surface, which SMLib numbers 90) names the file's face, so the face is left
 /// out and the import's warning says which: "face #1202".
@@ -7471,6 +7668,22 @@ fn a_parts_material_reaches_a_solid_it_maps() {
            #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
         + &material_property(700, "#50", "Steel", "7850.");
     assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+    // The link can be a later record of a complex entity. The index must still
+    // schedule the material reader even if no simple link exists.
+    let complex = mapped
+        .lines()
+        .map(|line| {
+            if line.contains("=PROPERTY_DEFINITION_REPRESENTATION(") {
+                line.replace("=PROPERTY_DEFINITION_REPRESENTATION(", "=(REPRESENTATION_ITEM('')PROPERTY_DEFINITION_REPRESENTATION(")
+                    .replace(");", "));")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(mapped.trim(), complex);
+    assert_eq!(cube_with(&complex), vec![(101, file("Steel", 7.85))]);
 }
 
 /// Two parts whose shapes are the one representation of the cube, each with a material of its own
@@ -8653,6 +8866,86 @@ fn the_background_heal_is_the_same_whatever_the_threads() {
             assert!(run(workers) == first, "{workers} workers");
         }
     }
+}
+
+/// A spare lane sees the exact same first check jobs as a real conversion. An item may
+/// have several failing classes but only one source attempt.
+#[cfg(not(target_arch = "wasm32"))]
+fn step_early_heal_jobs(placements: &[M4]) -> (Vec<checks::Job>, checks::Heals, Arc<parallel::EarlyHeals>) {
+    let (jobs, mut heals) = part_jobs(&hair_step_body(3e-4, 1e-3), placements);
+    let mut reading = StepReading::with_workers(&boxes_step(1, "early source"), 4).unwrap();
+    let rd = &mut reading.rd;
+    rd.check_jobs = jobs;
+    let mut queue = parallel::Queue::test_queue(4, rd.plan.len());
+    let early = queue.check_ahead(true).unwrap();
+    queue.fill(rd);
+    for _ in &rd.check_jobs {
+        assert!(queue.run_idle_check_for_test());
+    }
+    assert_eq!(early.pending_len(), 1);
+    assert_eq!(early.running(), 0);
+    heals.early = Some(early.clone());
+    (std::mem::take(&mut rd.check_jobs), heals, early)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_heals_one_source_and_rechecks_every_class() {
+    let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let places = [translation([5.0, 0.0, 0.0]), stretch, IDENTITY, translation([0.0, 7.0, 0.0])];
+    let (plain, baseline) = heal_run(&hair_step_body(3e-4, 1e-3), &places, 1);
+    let (jobs, heals, early) = step_early_heal_jobs(&places);
+    let checks = ImportChecks::start(jobs, heals, 3, None);
+    assert_eq!(&*checks.wait().unwrap(), &plain);
+    assert_eq!(early.used.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(early.pending_len(), 0);
+    let now = checks.heals().unwrap();
+    let base = baseline.unwrap();
+    assert_eq!(now.digest(), base.digest());
+    assert_eq!(now.bodies().len(), places.len());
+    for (a, b) in now.bodies().iter().zip(base.bodies()) {
+        assert_eq!((a.index, &a.face_origin, a.body.record()), (b.index, &b.face_origin, b.body.record()));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_rejects_a_different_source_class_or_verdict() {
+    for changed in 0..6 {
+        let (mut jobs, _, early) = step_early_heal_jobs(&[IDENTITY]);
+        let checks::Outcome::NeedsRepair(mut own) = checks::check(&jobs[0]) else { panic!("the hair step should fail") };
+        let mut outcomes = [checks::Outcome::NeedsRepair(own.clone())];
+        match changed {
+            0 => jobs[0].item = 999,
+            1 => jobs[0].source = Arc::new((*jobs[0].source).clone()),
+            2 => jobs[0].m = translation([100.0, 0.0, 0.0]),
+            3 => outcomes[0] = checks::Outcome::Passes,
+            4 => jobs[0].m[3][0] = -0.0,
+            _ => own = failed_as_read(),
+        }
+        assert!(early.take(7, &jobs, &outcomes, &[0], &own).is_none());
+        assert_eq!(early.pending_len(), 0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_discards_stopped_heals_and_allows_retry() {
+    let (jobs, heals, early) = step_early_heal_jobs(&[IDENTITY]);
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let checks = ImportChecks::start(jobs, heals, 2, Some(stop));
+    assert!(checks.wait().is_none());
+    assert!(checks.heals().is_none());
+    assert_eq!(early.pending_len(), 0);
+    assert_eq!(early.used.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let (jobs, heals, next) = step_early_heal_jobs(&[IDENTITY]);
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    assert!(checks.wait().is_some());
+    assert!(checks.heals().is_some());
+    assert_eq!(next.used.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let mut single = parallel::Queue::test_queue(1, 0);
+    assert!(single.check_ahead(true).is_none());
 }
 
 /// #17689: an import's checks heal in the background and say so when they end: a waiting import
@@ -13138,4 +13431,30 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_shared_returns_the_same_settled_parts_in_order() {
+    let text = boxes_step(MAX_WINDOW + 1, "background work and conversion");
+    let reference = step_import_with_workers(&text, 1).unwrap();
+    let read = StepReading::with_workers(&text, 12).unwrap();
+    let shared = read.finish_shared().unwrap();
+    // ImportChecks compares running tasks by Arc identity. Compare both fully
+    // settled imports, including every applied repair and appended warning.
+    let completed = super::settled(std::sync::Arc::unwrap_or_clone(shared)).unwrap();
+    assert_same_import(&reference, &completed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_check_ahead_shared_stops_and_retries_before_the_next_full_window() {
+    let text = boxes_step(MAX_WINDOW + 3, "shared retry after cancellation");
+    let read = StepReading::with_workers(&text, 12).unwrap();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| read.finish_shared()).is_err());
+    let fresh = StepReading::with_workers(&text, 12).unwrap().finish_shared().unwrap();
+    fresh.report.settled().unwrap();
+    assert_eq!(fresh.bodies.len(), MAX_WINDOW + 3);
 }

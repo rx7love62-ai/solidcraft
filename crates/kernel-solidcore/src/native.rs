@@ -446,28 +446,31 @@ pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidc
 pub(crate) fn smlib_record_ordered(
     record: &solidcore_record::brep::Brep,
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    smlib_record_ordered_with(record, false)
-}
-
-/// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`
-/// ([`solidcraft_smlib::Brep::from_record_enclosing_first`]).
-pub(crate) fn smlib_record_ordered_with(
-    record: &solidcore_record::brep::Brep,
-    enclosing_first: bool,
-) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
-    let brep = if enclosing_first {
-        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
-    } else {
-        solidcraft_smlib::Brep::from_record(record, true)
-    }
-    .map_err(|e| crate::smlib_error("SMLib", e))?;
+    let brep = smlib_record_with(record, false)?;
     let order = numbering(record, &brep);
     Ok((brep, order))
 }
 
-/// Where SMLib's faces and edges of `brep` (imported from `record`) are in the record's order:
-/// `None` where SMLib's export does not number them as the record does.
+/// Import the record without exporting it to determine its numbering. The STEP reader
+/// needs the canonical record itself and can verify the numbering on that same export.
+pub(crate) fn smlib_record_with(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> Result<solidcraft_smlib::Brep> {
+    if enclosing_first {
+        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+    } else {
+        solidcraft_smlib::Brep::from_record(record, true)
+    }
+    .map_err(|e| crate::smlib_error("SMLib", e))
+}
+
+/// The order whose faces and edges match the input record.
+pub(crate) enum Numbering {
+    Canonical,
+    Smlib,
+}
+
+/// Compare an existing export with the record SMLib imported. The caller can use just
+/// the face permutation without copying the order or any geometry.
 ///
 /// SMLib's export is in canonical order, and `order` says where SMLib's own face and edge `i`
 /// went in it. Where the canonical record numbers them as `record` does, `order` maps SMLib's
@@ -475,15 +478,25 @@ pub(crate) fn smlib_record_ordered_with(
 /// SMLib's faces and edges in the record's order, and canonical order can list them otherwise,
 /// a tube's seam edges among them): the export put back in SMLib's order then numbers them as
 /// `record` does, and SMLib's face and edge `i` are the record's `i`.
+pub(crate) fn numbering_from_export(
+    record: &solidcore_record::brep::Brep,
+    back: &solidcore_record::brep::Brep,
+    order: &solidcraft_smlib::history::Order,
+) -> Option<Numbering> {
+    if same_numbering(record, back) {
+        return Some(Numbering::Canonical);
+    }
+    let reordered = in_smlib_order(back, order)?;
+    same_numbering(record, &reordered).then_some(Numbering::Smlib)
+}
+
+/// Where each of SMLib's faces and edges is in the given record, when verified.
 fn numbering(record: &solidcore_record::brep::Brep, brep: &solidcraft_smlib::Brep) -> Option<solidcraft_smlib::history::Order> {
     match brep.to_native_ordered() {
-        Ok((back, order)) => {
-            if same_numbering(record, &back) {
-                return Some(order);
-            }
-            let in_smlib_order = in_smlib_order(&back, &order)?;
-            same_numbering(record, &in_smlib_order).then(solidcraft_smlib::history::Order::default)
-        }
+        Ok((back, order)) => Some(match numbering_from_export(record, &back, &order)? {
+            Numbering::Canonical => order,
+            Numbering::Smlib => Default::default(),
+        }),
         Err(e) => {
             log::debug!(target: "smlib", "no order for an operand: {e}");
             None

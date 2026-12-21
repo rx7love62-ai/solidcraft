@@ -22,8 +22,13 @@ use std::cell::RefCell;
 
 pub use solidcore::kernel::CancelToken;
 
+struct Scope {
+    token: CancelToken,
+    plain: bool,
+}
+
 thread_local! {
-    static CURRENT: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with `token` over the ops calls it makes on this thread. Within another token
@@ -33,26 +38,62 @@ pub fn within<R>(token: &CancelToken, f: impl FnOnce() -> R) -> R {
         Some(over) => token.either(&over),
         None => token.clone(),
     };
-    scoped(Some(next), f)
+    scoped(
+        Some(Scope {
+            token: next,
+            plain: false,
+        }),
+        f,
+    )
+}
+
+/// Like [`within`] for an application that supplies its own single token, made by
+/// [`CancelToken::new`] or [`CancelToken::after_polls`]. This permits independent
+/// read-only calls to run ahead only under a plain, uncounted stop flag. Use [`within`]
+/// for a token that could have been joined with [`CancelToken::either`]: its public
+/// poll count describes only the first token. Nested scopes remain conservative.
+pub fn within_plain_token<R>(token: &CancelToken, f: impl FnOnce() -> R) -> R {
+    if token.polls().is_some() || current().is_some() {
+        return within(token, f);
+    }
+    scoped(
+        Some(Scope {
+            token: token.clone(),
+            plain: true,
+        }),
+        f,
+    )
+}
+
+pub(crate) fn permits_prefetch() -> bool {
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_none_or(|scope| scope.plain && !scope.token.is_explicitly_cancelled())
+    })
 }
 
 /// The token over this thread's ops calls, to hand to the threads its work starts.
 #[must_use]
 pub fn current() -> Option<CancelToken> {
-    CURRENT.with(|c| c.borrow().clone())
+    CURRENT.with(|c| c.borrow().as_ref().map(|scope| scope.token.clone()))
 }
 
 /// Whether the token over this thread's ops calls is cancelled (`false` with none).
 #[must_use]
 pub fn is_cancelled() -> bool {
-    CURRENT.with(|c| c.borrow().as_ref().is_some_and(CancelToken::is_cancelled))
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.token.is_cancelled())
+    })
 }
 
 /// Runs `f` with exactly `token` over this thread's ops calls (`None`: none), putting back the
 /// one before after it, also on a panic.
-fn scoped<R>(token: Option<CancelToken>, f: impl FnOnce() -> R) -> R {
+fn scoped<R>(token: Option<Scope>, f: impl FnOnce() -> R) -> R {
     /// The token before, put back on drop.
-    struct Restore(Option<CancelToken>);
+    struct Restore(Option<Scope>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
@@ -66,6 +107,28 @@ fn scoped<R>(token: Option<CancelToken>, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_never_crosses_an_unknown_or_counted_scope() {
+        let plain = CancelToken::new();
+        let counted = CancelToken::after_polls(50);
+        assert!(permits_prefetch());
+        within_plain_token(&plain, || {
+            assert!(permits_prefetch());
+            within(&plain, || assert!(!permits_prefetch()));
+            assert!(permits_prefetch());
+            plain.cancel();
+            assert!(!permits_prefetch());
+        });
+        plain.reset();
+        within_plain_token(&counted, || assert!(!permits_prefetch()));
+        within(&plain.either(&counted), || {
+            assert!(!permits_prefetch());
+            within_plain_token(&plain, || assert!(!permits_prefetch()));
+        });
+        assert_eq!(counted.polls(), Some(0));
+        assert!(permits_prefetch());
+    }
 
     #[test]
     fn scopes_nest_and_end() {

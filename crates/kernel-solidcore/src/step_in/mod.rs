@@ -536,8 +536,11 @@ impl Reader {
     }
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
-    /// items for progress.
-    fn index(&mut self) {
+    /// items for progress. Return the product definitions in id order and whether any
+    /// record can link material or validation data to a representation.
+    fn index(&mut self) -> (Vec<u64>, bool) {
+        let mut products = Vec::new();
+        let mut has_property_link = false;
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
@@ -556,6 +559,10 @@ impl Reader {
         let mut solid_items = 0;
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
+            // Both property readers look through all records of a complex instance.
+            if !has_property_link && e.is_complex() && e.has("PROPERTY_DEFINITION_REPRESENTATION") {
+                has_property_link = true;
+            }
             if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
                 solid_items += 1;
             }
@@ -569,6 +576,7 @@ impl Reader {
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
             match e.name() {
+                "PRODUCT_DEFINITION" => products.push(id),
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
                         pds.insert(id, d);
@@ -582,6 +590,7 @@ impl Reader {
                     }
                 }
                 "PROPERTY_DEFINITION_REPRESENTATION" => {
+                    has_property_link = true;
                     if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
                         property_reps.insert(property, representation);
                     }
@@ -775,6 +784,7 @@ impl Reader {
                 self.once = once;
             }
         }
+        (products, has_property_link)
     }
 
     /// First colour reachable from a style list (bounded search).
@@ -1366,7 +1376,25 @@ impl Reader {
                         *slot = Some(self.bodies.len());
                     }
                     let color = self.colors.get(&item).copied();
-                    let body = dress_with(&self.colors, &self.color_names, &self.opacity, body, item, &face_origin);
+                    // Paint and face identities come solely from the item and the ordered face
+                    // origins. Never reuse these on a placement that changed the face order.
+                    let original = self.shown.get(&item).map(|(shared, _)| &shared.original);
+                    let body = if let Some(first) = original.filter(|first| {
+                        first.face_sources().is_some_and(|sources| {
+                            sources.len() == face_origin.len()
+                                && sources.iter().zip(&face_origin).all(|(source, expected)| {
+                                    matches!(source, Some(crate::FaceSource::Imported { item: id, face, payload_sha256: None, producer: None })
+                                    if *id == item && face == expected)
+                                })
+                        })
+                    }) {
+                        let mut body = body.with_color(color);
+                        body.paint = first.paint.clone();
+                        body.regularization_protected |= body.paint().is_some_and(|paint| !paint.faces.is_empty());
+                        body.with_face_sources(first.face_sources.clone())
+                    } else {
+                        dress_with(&self.colors, &self.color_names, &self.opacity, body, item, &face_origin)
+                    };
                     // Every instance of a part placed more than once shows its first instance's
                     // mesh, placed (the first one too: meshing its own would mesh the part twice).
                     let body = match self.shown.get(&item) {
@@ -2460,19 +2488,18 @@ impl LiveReading {
         };
         let mut rd = Reader::new(ex.clone(), workers);
         rd.watch = watch.clone();
-        solidcraft_profile::scope("import", "step.index", || rd.index());
-        // The figures the file states for its parts are about whole parts: a read of one body
-        // occurrence does not check them.
-        if body_index.is_none() {
-            rd.stated = solidcore_step::validation::read(&ex);
+        let (mut roots, has_property_link) = solidcraft_profile::scope("import", "step.index", || rd.index());
+        if has_property_link {
+            // Stated figures refer to whole parts. A read of one occurrence does not check them.
+            if body_index.is_none() {
+                rd.stated = solidcore_step::validation::read(&ex);
+            }
+            rd.read_materials();
         }
-        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
-        let mut roots: Vec<u64> =
-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
-        roots.sort();
+        roots.retain(|id| !child_pds.contains(id));
         let templates = rd.mapped_template_products(&roots);
         let identity = IDENTITY;
         let mut tree = Vec::new();
@@ -2594,7 +2621,7 @@ impl LiveReading {
     fn finish(mut self) -> Result<StepImport> {
         let stored = self.stored.take();
         let over = solidcraft_smlib::stop::current();
-        let imp = self.finish_checking(over)?;
+        let imp = self.finish_checking(over, true)?;
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }
@@ -2603,13 +2630,27 @@ impl LiveReading {
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// started (under `over` too, when given): `ImportReport::checks`.
-    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
+    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>, _wait_for_checks: bool) -> Result<StepImport> {
         // Explicit frame-by-frame reads keep their original step size. A desktop caller
         // finishing the whole read can start independent parts across the next window boundary.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut early = None;
         #[cfg(not(target_arch = "wasm32"))]
         if !self.single && self.rd.plan.len() - self.rd.converted > MAX_WINDOW {
             let parent = solidcraft_smlib::stop::current();
             parallel::with_queue(&self.rd.ex.clone(), self.rd.workers, self.rd.converted, |mut queue| {
+                // In a large native shared read the conversion scope already cancels
+                // unfinished checks at shutdown. A running repair belongs to the report.
+                // Do not settle or apply it here. Poll-limited calls retain their order.
+                let check_while_converting = _wait_for_checks
+                    || (self.heal && self.rd.workers >= 12
+                        && !solidcraft_smlib::stop::token().is_some_and(|t| t.polls().is_some()));
+                if check_while_converting
+                    && self.rd.check_parts
+                    && let Some(q) = queue.as_deref_mut()
+                {
+                    early = q.check_ahead(self.heal);
+                }
                 loop {
                     if parent.as_ref().is_some_and(|token| token.is_stopped()) {
                         self.rd.cancelled = true;
@@ -2657,9 +2698,15 @@ impl LiveReading {
         } else {
             checks::Heals {
                 as_read: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                early,
                 instances: std::mem::take(&mut rd.instances),
-                paints: checks::Paints { colors: rd.colors.clone(), color_names: rd.color_names.clone(), opacity: rd.opacity.clone() },
-                uses: rd.uses.clone(),
+                paints: checks::Paints {
+                    colors: std::mem::take(&mut rd.colors),
+                    color_names: std::mem::take(&mut rd.color_names),
+                    opacity: std::mem::take(&mut rd.opacity),
+                },
+                uses: std::mem::take(&mut rd.uses),
             }
         };
         report.checks = if self.single {
@@ -2715,7 +2762,7 @@ impl LiveReading {
     /// still running (`ImportReport::checks`; in the steps before, with no worker threads).
     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
-        let imp = Arc::new(self.finish_checking(None)?);
+        let imp = Arc::new(self.finish_checking(None, false)?);
         if let Some(key) = key {
             remember(key, heal, &imp, small);
         }

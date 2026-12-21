@@ -365,9 +365,57 @@ pub fn pcurves_within(
     tolerance: f64,
     domain: Option<[[f64; 2]; 2]>,
 ) -> Result<Vec<Vec<Curve2>>> {
+    let (on, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
+    close_loops(&on, loops, each, tolerance)
+}
+
+/// A face's pcurves before or after aligning the periodic parameters of its loops.
+#[derive(Debug, PartialEq)]
+pub enum FacePcurves<C> {
+    /// Every use has its pcurve and the loops have been closed.
+    Closed(Vec<Vec<C>>),
+    /// The uses before closing any loop. Missing pcurves are left for the caller.
+    Open(Vec<Vec<Option<C>>>),
+}
+
+/// As [`pcurves_within`] if all uses have a pcurve. Otherwise return [`exact_pcurves`]'s
+/// unclosed loops, so the caller can supply the missing uses before closing any loop.
+///
+/// # Errors
+/// As [`exact_pcurves`], plus any error closing a complete face.
+pub fn pcurves_if_complete(
+    surface_record: &Surface,
+    loops: &[Vec<EdgeUse<'_>>],
+    tolerance: f64,
+    domain: Option<[[f64; 2]; 2]>,
+) -> Result<FacePcurves<Curve2>> {
+    let (on, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
+    if each.iter().flatten().any(Result::is_err) {
+        return Ok(FacePcurves::Open(available(each)));
+    }
+    close_loops(&on, loops, each, tolerance).map(FacePcurves::Closed)
+}
+
+type PerUse = Vec<Vec<Result<Curve2>>>;
+
+fn face_pcurves(
+    surface_record: &Surface,
+    loops: &[Vec<EdgeUse<'_>>],
+    tolerance: f64,
+    domain: Option<[[f64; 2]; 2]>,
+) -> Result<(On, PerUse)> {
     check_size(loops, tolerance)?;
     let on = On::new(surface_record)?.within(domain);
     let each = each_pcurve(surface_record, &on, loops, tolerance)?;
+    Ok((on, each))
+}
+
+fn close_loops(
+    on: &On,
+    loops: &[Vec<EdgeUse<'_>>],
+    each: PerUse,
+    tolerance: f64,
+) -> Result<Vec<Vec<Curve2>>> {
     let mut out = Vec::new();
     for (l, pcs) in loops.iter().zip(each) {
         let mut fitted = Vec::new();
@@ -389,12 +437,14 @@ pub fn exact_pcurves(
     tolerance: f64,
     domain: Option<[[f64; 2]; 2]>,
 ) -> Result<Vec<Vec<Option<Curve2>>>> {
-    check_size(loops, tolerance)?;
-    let on = On::new(surface_record)?.within(domain);
-    Ok(each_pcurve(surface_record, &on, loops, tolerance)?
-        .into_iter()
+    let (_, each) = face_pcurves(surface_record, loops, tolerance, domain)?;
+    Ok(available(each))
+}
+
+fn available(each: PerUse) -> Vec<Vec<Option<Curve2>>> {
+    each.into_iter()
         .map(|l| l.into_iter().map(Result::ok).collect())
-        .collect())
+        .collect()
 }
 
 /// The most control points along a direction of a patch or an edge [`boundary_iso`] proves
@@ -1206,7 +1256,7 @@ fn each_pcurve(
     on: &On,
     loops: &[Vec<EdgeUse<'_>>],
     tolerance: f64,
-) -> Result<Vec<Vec<Result<Curve2>>>> {
+) -> Result<PerUse> {
     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
     // A seam edge used twice is worked out once.
     let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
@@ -1386,6 +1436,8 @@ struct On {
     dom: Domain,
     /// The face's own parameter box, where its kernel gives one.
     face: Option<[[f64; 2]; 2]>,
+    #[cfg(test)]
+    projections: std::cell::Cell<usize>,
 }
 
 impl On {
@@ -1398,6 +1450,8 @@ impl On {
             starts: uv::Starts::default(),
             dom,
             face: None,
+            #[cfg(test)]
+            projections: std::cell::Cell::new(0),
         })
     }
 
@@ -1657,11 +1711,15 @@ impl On {
         // Within the record's tolerance, as the closed forms on analytic surfaces are, and never
         // looser than rounding.
         let exact = (0.5 * tol).max(EXACT * size);
-        let line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline {
-            knots: vec![t0, t0, t1, t1],
-            points: vec![a, b],
+        // Test in order. The later candidates need two more projections, but none
+        // can change which line is first to lift within this same threshold.
+        let accepted = |a: [f64; 2], b: [f64; 2]| {
+            let pc = Curve2::Spline {
+                knots: vec![t0, t0, t1, t1],
+                points: vec![a, b],
+            };
+            self.lifts(&pc, curve, [t0, t1], exact).then_some(pc)
         };
-        let mut candidates = Vec::new();
         let middle = self.project_in(pm, exact);
         // Each end on the sheet of the edge's middle: an end on the seam of a closed form projects
         // to either side of it, and on the far side the segment between the ends runs the wrong
@@ -1680,39 +1738,38 @@ impl On {
             self.project_in(p1, exact).map(sheet),
         );
         if let (Some(a), Some(b)) = ends {
-            candidates.push(line(a, b));
-        }
-        // One parameter fixed where the edge's middle is (an end on a seam or at an apex may
-        // project anywhere along it), the other from the ends.
-        if let (Some(a), Some(b), Some(m)) = (ends.0, ends.1, middle) {
-            candidates.push(line([m[0], a[1]], [m[0], b[1]]));
-            candidates.push(line([a[0], m[1]], [b[0], m[1]]));
+            if let Some(pc) = accepted(a, b) {
+                return Some(pc);
+            }
+            // One parameter fixed where the edge's middle is (an end on a seam or at an
+            // apex may project anywhere along it), the other from the ends.
+            let m = middle?;
+            if let Some(pc) = accepted([m[0], a[1]], [m[0], b[1]])
+                .or_else(|| accepted([a[0], m[1]], [b[0], m[1]]))
+            {
+                return Some(pc);
+            }
         }
         // u or v moving at a steady pace in the edge's own parameter, the other fixed (or both
         // moving): a rim on the face's quarter grid, its knots scaled or turned over (a closed
         // rim's two ends are one point on the seam, so its pace is read inside it, from a quarter
         // to three quarters along, unwrapped from the middle).
-        if let Some(m) = self.project_in(pm, exact) {
-            let tm = 0.5 * (t0 + t1);
-            let (ta, tb) = (t0 + 0.25 * (t1 - t0), t0 + 0.75 * (t1 - t0));
-            let near = |t: f64| curve.point(t).and_then(|p| self.project(p, Some(m), exact));
-            if let (Some(a), Some(b)) = (near(ta), near(tb)) {
-                let pace = [(b[0] - a[0]) / (tb - ta), (b[1] - a[1]) / (tb - ta)];
-                let at = |t: f64, moving: [bool; 2]| {
-                    let d = t - tm;
-                    [
-                        m[0] + if moving[0] { pace[0] * d } else { 0.0 },
-                        m[1] + if moving[1] { pace[1] * d } else { 0.0 },
-                    ]
-                };
-                for moving in [[true, false], [false, true], [true, true]] {
-                    candidates.push(line(at(t0, moving), at(t1, moving)));
-                }
-            }
-        }
-        candidates
+        let m = middle?;
+        let tm = 0.5 * (t0 + t1);
+        let (ta, tb) = (t0 + 0.25 * (t1 - t0), t0 + 0.75 * (t1 - t0));
+        let near = |t: f64| curve.point(t).and_then(|p| self.project(p, Some(m), exact));
+        let (a, b) = (near(ta)?, near(tb)?);
+        let pace = [(b[0] - a[0]) / (tb - ta), (b[1] - a[1]) / (tb - ta)];
+        let at = |t: f64, moving: [bool; 2]| {
+            let d = t - tm;
+            [
+                m[0] + if moving[0] { pace[0] * d } else { 0.0 },
+                m[1] + if moving[1] { pace[1] * d } else { 0.0 },
+            ]
+        };
+        [[true, false], [false, true], [true, true]]
             .into_iter()
-            .find(|pc| self.lifts(pc, curve, [t0, t1], exact))
+            .find_map(|moving| accepted(at(t0, moving), at(t1, moving)))
     }
 
     /// Whether `pc` lifts onto `curve` within `target` along `range` (evenly, and inside its
@@ -1763,6 +1820,8 @@ impl On {
 
     /// The parameters of `p` within `accept`, from `near` (and unwrapped to it) when given.
     fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        #[cfg(test)]
+        self.projections.set(self.projections.get() + 1);
         let mut q = self.surface.project_with(&self.starts, p, near, accept)?;
         if let Some(n) = near {
             for ((x, nd), period) in q.iter_mut().zip(n).zip(self.dom.period) {
@@ -2077,19 +2136,53 @@ fn move_by(c: &mut Curve2, d: usize, by: f64) {
 
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
 pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
-    let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
-        Curve2::Spline { knots, points } => {
-            (knots, points.iter().map(|&[u, v]| [u, v, 1.0]).collect())
+    match c {
+        Curve2::Spline { knots, points } => eval_spline(knots, points, t),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            eval_rational_spline(knots, homogeneous, t)
         }
-        Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
+    }
+}
+
+/// [`eval`] for a polynomial pcurve borrowed from a record.
+#[must_use]
+pub fn eval_spline(knots: &[f64], points: &[[f64; 2]], t: f64) -> Option<[f64; 2]> {
+    eval_points(knots, points.len(), t, |i| {
+        points.get(i).map(|&[u, v]| [u, v, 1.0])
+    })
+}
+
+/// [`eval`] for a rational pcurve with homogeneous `[u*w, v*w, w]` control points.
+#[must_use]
+pub fn eval_rational_spline(knots: &[f64], homogeneous: &[[f64; 3]], t: f64) -> Option<[f64; 2]> {
+    eval_points(knots, homogeneous.len(), t, |i| homogeneous.get(i).copied())
+}
+
+fn eval_points(
+    knots: &[f64],
+    count: usize,
+    t: f64,
+    point: impl Fn(usize) -> Option<[f64; 3]>,
+) -> Option<[f64; 2]> {
+    let p = knots.len().checked_sub(count.checked_add(1)?)?;
+    let span = find_span(knots, p, count, t)?;
+    // Both evaluators use A2.2 in the same arithmetic order. Keep the original span
+    // search, including its endpoint slack, and the unrestricted degree above W - 1.
+    let mut local = [0.0; solidcore_nurbs::W];
+    let wide;
+    let n = if p < solidcore_nurbs::W {
+        solidcore_nurbs::basis_funs(knots, span, p, t, &mut local)?;
+        local.get(..=p)?
+    } else {
+        wide = basis(knots, p, span, t)?;
+        wide.as_slice()
     };
-    let p = knots.len().checked_sub(h.len() + 1)?;
-    let span = find_span(knots, p, h.len(), t)?;
-    let n = basis(knots, p, span, t)?;
+    // Only p + 1 control points contribute. Keep the weight sum and division
+    // even on a polynomial curve, where normalising it away changes rounding.
     let mut s = [0.0; 3];
     for (j, nj) in n.iter().enumerate() {
-        let q = h.get(span + j - p)?;
-        for (a, x) in s.iter_mut().zip(q) {
+        let q = point(span + j - p)?;
+        for (a, x) in s.iter_mut().zip(&q) {
             *a += nj * x;
         }
     }

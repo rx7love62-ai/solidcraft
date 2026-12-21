@@ -637,6 +637,40 @@ fn curves_without_a_closed_form_are_refused() {
         );
     }
 }
+
+/// One missing pcurve leaves even a complete preceding loop unclosed, for the importer
+/// to supply its own curves. An invalid use is still an error for the entire face.
+#[test]
+fn an_incomplete_face_keeps_the_exact_uses_and_the_input_checks() {
+    let plane = Surface::Plane {
+        origin: [0.; 3],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    };
+    let line = Curve::Line {
+        start: [0.; 3],
+        end: [1., 0., 0.],
+    };
+    let circle = Curve::Circle {
+        frame: about_z([3., 1., 0.], false),
+        radius: 2.,
+    };
+    let mut loops = one(&line, [0., 1.]);
+    let mut missing = one(&circle, [0., 3.]);
+    missing[0][0].edge = 1;
+    loops.extend(missing);
+    let expected = exact_pcurves(&plane, &loops, 1e-6, None).unwrap();
+    assert!(expected[0][0].is_some() && expected[1][0].is_none());
+    assert_eq!(
+        pcurves_if_complete(&plane, &loops, 1e-6, None),
+        Ok(FacePcurves::Open(expected))
+    );
+    loops[1][0].interval = [0., f64::NAN];
+    let error = exact_pcurves(&plane, &loops, 1e-6, None).unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    assert_eq!(pcurves_if_complete(&plane, &loops, 1e-6, None), Err(error));
+}
+
 /// The ends of each use in loop order and the loop's signed area in (u, v).
 fn walk(l: &[EdgeUse<'_>], pcs: &[Curve2]) -> (Vec<([f64; 2], [f64; 2])>, f64) {
     let mut ring = Vec::new();
@@ -719,7 +753,14 @@ fn a_seam_used_twice_gets_pcurves_a_period_apart() {
             given: None,
         },
     ];
-    let pcs = &pcurves(&cylinder, std::slice::from_ref(&l), 1e-9).unwrap()[0];
+    let loops = std::slice::from_ref(&l);
+    let expected = pcurves(&cylinder, loops, 1e-9).unwrap();
+    let FacePcurves::Closed(closed) = pcurves_if_complete(&cylinder, loops, 1e-9, None).unwrap()
+    else {
+        panic!("the cylinder and its seam have exact pcurves");
+    };
+    assert_eq!(closed, expected);
+    let pcs = &closed[0];
     let (ends, area) = walk(&l, pcs);
     for k in 0..4 {
         let (end, start) = (ends[k].1, ends[(k + 1) % 4].0);
@@ -2580,6 +2621,100 @@ fn a_pcurves_derivative_is_answered_on_its_interval_and_only_in_numbers() {
     assert_eq!(eval_d1(&far, 0.5), None);
 }
 
+/// The former evaluation path materialised the full homogeneous array and used the
+/// unrestricted-degree basis for every query. Keep it as a bitwise oracle in tests.
+fn eval_full_polygon(c: &Curve2, t: f64) -> Option<[f64; 2]> {
+    let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
+        Curve2::Spline { knots, points } => {
+            (knots, points.iter().map(|&[u, v]| [u, v, 1.0]).collect())
+        }
+        Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
+    };
+    let p = knots.len().checked_sub(h.len() + 1)?;
+    let span = find_span(knots, p, h.len(), t)?;
+    let n = basis(knots, p, span, t)?;
+    let mut s = [0.0; 3];
+    for (j, nj) in n.iter().enumerate() {
+        let q = h.get(span + j - p)?;
+        for (a, x) in s.iter_mut().zip(q) {
+            *a += nj * x;
+        }
+    }
+    (s[2].abs() > 0.0).then(|| [s[0] / s[2], s[1] / s[2]])
+}
+
+#[test]
+fn borrowed_pcurve_evaluation_preserves_every_coordinate_bit() {
+    let mut curves = vec![
+        Curve2::Spline {
+            knots: Vec::new(),
+            points: Vec::new(),
+        },
+        Curve2::Spline {
+            knots: vec![-2., 2.],
+            points: vec![[-0., 3.]],
+        },
+        Curve2::RationalSpline {
+            knots: vec![-2., -2., 2., 2.],
+            homogeneous: vec![[1., 2., 1.], [3., 4., -1.]],
+        },
+    ];
+    // Repeated interior knots and both sides of the fixed-size basis limit.
+    for p in [1, 2, 3, 8, solidcore_nurbs::W - 1, solidcore_nurbs::W, 31] {
+        let mut knots = vec![-2.; p + 1];
+        knots.extend([-0.75, 0., 0.125, 1.]);
+        if p > 1 {
+            knots.insert(p + 3, 0.);
+        }
+        knots.extend(std::iter::repeat_n(2., p + 1));
+        let points: Vec<_> = (0..knots.len() - p - 1)
+            .map(|i| [i as f64 * -0.3, 1e6 + 1.0 / (1 + i) as f64])
+            .collect();
+        let homogeneous = points
+            .iter()
+            .enumerate()
+            .map(|(i, &[x, y])| {
+                let w = 0.125 * (i + 1) as f64;
+                [x * w, y * w, w]
+            })
+            .collect();
+        curves.push(Curve2::RationalSpline {
+            knots: knots.clone(),
+            homogeneous,
+        });
+        curves.push(Curve2::Spline { knots, points });
+    }
+    let bits = |p: Option<[f64; 2]>| p.map(|v| v.map(f64::to_bits));
+    for curve in &curves {
+        let special = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -3.,
+            (-2.0_f64).next_down(),
+            -0.75,
+            -0.,
+            0.,
+            0.125_f64.next_down(),
+            0.125,
+            0.125_f64.next_up(),
+            1.,
+            2.0_f64.next_up(),
+            3.,
+        ];
+        for t in special
+            .into_iter()
+            .chain((0..=128).map(|i| f64::from(i) / 32. - 2.))
+        {
+            assert_eq!(
+                bits(eval(curve, t)),
+                bits(eval_full_polygon(curve, t)),
+                "{curve:?} at {t}"
+            );
+        }
+    }
+}
+
 /// A degree-1 patch over [0, 1]² on the corners (0, 0, 0), (0, 10, 0), (10, 0, 0) and (10, 10,
 /// `top`): not a parallelogram for a `top` other than 0, so not a plane ([`flat_patch`]).
 fn twisted(top: f64) -> Surface {
@@ -2612,6 +2747,50 @@ const SIDES: [([f64; 2], [f64; 2]); 4] = [
     ([0., 0.], [0., 1.]),
     ([1., 0.], [1., 1.]),
 ];
+
+/// The patch's straight sides need only their midpoint and ends. A curve with a
+/// nonuniform pace needs the two quarter points too. No search repeats the midpoint.
+#[test]
+fn spline_lines_project_each_needed_point_once() {
+    let surface = twisted(2.);
+    let tol = 1e-6;
+    for (a, b) in SIDES {
+        let edge = boundary_edge(2., a, b, 0.);
+        let on = On::new(&surface).unwrap();
+        let curve = CurveEval::new(&edge).unwrap();
+        let pc = on.along(&curve, [0., 1.], tol).unwrap();
+        assert_eq!(on.projections.get(), 3);
+        assert!(lift_error(&surface, &edge, [0., 1.], &pc) <= 0.5 * tol);
+    }
+    // x = 4t + 6t^2 along v = 0: no straight parameter line has this pace.
+    let uneven = Curve::Spline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        points: vec![[0.; 3], [2., 0., 0.], [10., 0., 0.]],
+    };
+    let far = boundary_edge(2., [0., 0.], [1., 0.], 5.);
+    for (edge, count) in [(&uneven, 5), (&far, 3)] {
+        let on = On::new(&surface).unwrap();
+        let curve = CurveEval::new(edge).unwrap();
+        assert!(on.along(&curve, [0., 1.], tol).is_none());
+        assert_eq!(on.projections.get(), count);
+    }
+}
+
+/// A candidate within the projection's rounding allowance must still pass the
+/// edge's tighter final lift test. The offset here lies between those thresholds.
+#[test]
+fn a_line_within_rounding_still_has_to_meet_the_edge_tolerance() {
+    let (surface, edge) = metres_edge(1e-6);
+    let on = On::new(&surface).unwrap();
+    let curve = CurveEval::new(&edge).unwrap();
+    let tol = 1e-7;
+    let pc = on.along(&curve, [0., 1.], tol).unwrap();
+    assert!(!on.lifts(&pc, &curve, [0., 1.], 0.5 * tol));
+    assert!(matches!(
+        on.pcurve(&edge, &curve, [0., 1.], tol),
+        Err(Error::Failed(_))
+    ));
+}
 
 /// A whole boundary curve of a patch gets the straight (u, v) line along it by a proved bound,
 /// whatever its offset within the cap, running either way; and the bound is the gap it has.

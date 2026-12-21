@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
-use solidcore_ops::curve_gap::GapFace;
+use solidcore_ops::curve_gap::{GapFace, GapQuery};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
@@ -281,6 +281,16 @@ pub(crate) struct EdgeB {
 }
 
 impl EdgeB {
+    /// Both serial and speculative proofs use the same curve, interval and cutoffs.
+    fn gap_query<'a>(&'a self, pcurve: &'a Curve2, most: f64) -> GapQuery<'a> {
+        let (curve, interval) = match &self.form {
+            Some((c, i)) => (c, *i),
+            None => (&self.curve, self.interval),
+        };
+        let held = self.tolerance.min(self.pcurve_tolerance);
+        GapQuery { curve, interval, pcurve, floor: GAP_PROOF_FLOOR * held, limits: [0.5 * held, most / PROVED_GAP_FACTOR] }
+    }
+
     /// A full circle whose seam is just off the face's quarter grid can have a clipped
     /// fifth span that the spline check sees as a pole. Put the seam on the grid before
     /// making the pcurves. The circle, its winding and its sole vertex stay the same.
@@ -1111,6 +1121,61 @@ impl<'t> Assembly<'t> {
         Ok(())
     }
 
+    /// Try a batch only for spline faces with several nontrivial spline edges. A use
+    /// repeated anywhere on this face may read a tolerance raised by an earlier use:
+    /// keep that whole face serial. Vertex tolerances and the set of noted edges are
+    /// read or changed only when applying the answers, in the original order.
+    fn edge_gap_queries<'a>(
+        &'a self,
+        surface: &BSurface,
+        edge_loops: &[Vec<(u32, bool)>],
+        pcs: &'a [Vec<Curve2>],
+        most: f64,
+    ) -> Option<Vec<GapQuery<'a>>> {
+        if cfg!(target_arch = "wasm32")
+            || !matches!(surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. })
+            || edge_loops.len() != pcs.len()
+        {
+            return None;
+        }
+        let count = edge_loops.iter().try_fold(0usize, |n, l| n.checked_add(l.len()))?;
+        if !(2..=256).contains(&count) {
+            return None;
+        }
+        let mut heavy = 0;
+        for &(e, _) in edge_loops.iter().flatten() {
+            let edge = self.edges.get(e as usize)?;
+            let large = match edge.form.as_ref().map_or(&edge.curve, |(c, _)| c) {
+                BCurve::Spline { points, .. } => points.len() >= 8,
+                BCurve::RationalSpline { homogeneous, .. } => homogeneous.len() >= 8,
+                _ => false,
+            };
+            if large {
+                heavy += 1;
+                if heavy == 2 {
+                    break;
+                }
+            }
+        }
+        if heavy < 2 {
+            return None;
+        }
+        let mut seen = HashSet::with_capacity(count);
+        let mut queries = Vec::with_capacity(count);
+        for (l, pc) in edge_loops.iter().zip(pcs) {
+            if l.len() != pc.len() {
+                return None;
+            }
+            for (&(e, _), c) in l.iter().zip(pc) {
+                if !seen.insert(e) {
+                    return None;
+                }
+                queries.push(self.edges.get(e as usize)?.gap_query(c, most));
+            }
+        }
+        Some(queries)
+    }
+
     /// An edge's curve as the file has it may lie off a face's surface by more than the file's
     /// uncertainty states (an intersection curve written looser than its context). Each use's
     /// gap, between its pcurve on the surface and its edge's curve at each parameter of the edge,
@@ -1145,13 +1210,12 @@ impl<'t> Assembly<'t> {
             Some(Err(_)) | None => None,
         };
         let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * self.tol);
+        let mut prepared =
+            proving.as_ref().and_then(|f| f.try_same_parameter_gaps(self.edge_gap_queries(surface, edge_loops, pcs, most)?)).into_iter().flatten();
         for (l, pc) in edge_loops.iter().zip(pcs) {
             for (&(e, _), c) in l.iter().zip(pc) {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-                let (curve, [t0, t1]) = match &edge.form {
-                    Some((c, i)) => (c, *i),
-                    None => (&edge.curve, edge.interval),
-                };
+                let GapQuery { curve, interval: [t0, t1], floor, limits, .. } = edge.gap_query(c, most);
                 let tolerance = edge.tolerance;
                 // A bound within half of what the edge already holds (its tolerance and its
                 // pcurve allowance) raises neither, whatever its value; one that would take the
@@ -1160,10 +1224,11 @@ impl<'t> Assembly<'t> {
                 // records) is measured as one it does not enclose. The cutoff is checked again on
                 // the bound: a line's adds its segment's slack after the kernel's cutoff, so it
                 // may come back just past it, and is measured then, as a gap past it is.
-                let held = tolerance.min(edge.pcurve_tolerance);
-                let asked = proving
-                    .as_ref()
-                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, most / PROVED_GAP_FACTOR]));
+                let asked = match prepared.next() {
+                    Some(_) if solidcore_ops::cancel::is_cancelled() => Some(Err(solidcore_ops::Error::Cancelled)),
+                    Some(bound) => Some(Ok(bound)),
+                    None => proving.as_ref().map(|f| f.same_parameter_gap(curve, [t0, t1], c, floor, limits)),
+                };
                 let proved = match asked {
                     Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= most => Some(bound),
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
@@ -2430,86 +2495,102 @@ impl<'t> Assembly<'t> {
         };
         // Closed forms where the geometry has them; the kernel makes the rest (`trims`).
         let fit = self.pcurve_tolerance();
-        let mut exact = pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?;
-        // The producer's pcurve of each use with no closed form, where it gives one.
-        let mut took_given = false;
-        for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
-            for ((pc, g), &(e, _)) in l.iter_mut().zip(g).zip(es) {
-                // A use of an edge on a NURBS form runs in the form's parameter, not the curve's.
-                let on_form = self.edges.get(e as usize).is_none_or(|x| x.form.is_some());
-                if pc.is_none()
-                    && !on_form
-                    && let Some(c) = g
+        // Complete faces can be closed on the same surface, uses and tolerances in one pass.
+        // A wound face still needs its unclosed uses: it selects turns even for an exact curve.
+        let first = {
+            let uses = uses_of(&self.edges, &edge_loops, None)?;
+            if wound {
+                pcurve::exact_pcurves(&surface, &uses, fit, box_on_form).map(pcurve::FacePcurves::Open)
+            } else {
+                pcurve::pcurves_if_complete(&surface, &uses, fit, box_on_form)
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        let (mut pcs, took_given) = match first {
+            pcurve::FacePcurves::Closed(pcs) => (pcs, false),
+            pcurve::FacePcurves::Open(mut exact) => {
+                // The producer's pcurve of each use with no closed form, where it gives one.
+                let mut took_given = false;
+                for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
+                    for ((pc, g), &(e, _)) in l.iter_mut().zip(g).zip(es) {
+                        // A use of an edge on a NURBS form runs in the form's parameter, not the curve's.
+                        let on_form = self.edges.get(e as usize).is_none_or(|x| x.form.is_some());
+                        if pc.is_none()
+                            && !on_form
+                            && let Some(c) = g
+                        {
+                            *pc = Some(c.clone());
+                            took_given = true;
+                        }
+                    }
+                }
+                // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
+                // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
+                // closed form on it, and the kernel's trims are made for an edge off their surface. Its
+                // closed form is taken on the face's form not cut short (the same quarter grid, so the
+                // same parameters), and put on the range below as the others are ([`onto_form`]).
+                let mut uncut_forms = false;
+                if !wound
+                    && exact.iter().flatten().any(Option::is_none)
+                    && let (Some(e), Some(_)) = (extent, &form)
+                    && let Some((uncut, d)) = crate::kernel::form::surface_within(&label, e, 0.0)
                 {
-                    *pc = Some(c.clone());
-                    took_given = true;
-                }
-            }
-        }
-        // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
-        // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
-        // closed form on it, and the kernel's trims are made for an edge off their surface. Its
-        // closed form is taken on the face's form not cut short (the same quarter grid, so the
-        // same parameters), and put on the range below as the others are ([`onto_form`]).
-        let mut uncut_forms = false;
-        if !wound
-            && exact.iter().flatten().any(Option::is_none)
-            && let (Some(e), Some(_)) = (extent, &form)
-            && let Some((uncut, d)) = crate::kernel::form::surface_within(&label, e, 0.0)
-        {
-            let wide = pcurve::exact_pcurves(&uncut, &uses_of(&self.edges, &edge_loops, None)?, fit, Some(d)).map_err(|e| e.to_string())?;
-            for (l, w) in exact.iter_mut().zip(wide) {
-                for (pc, w) in l.iter_mut().zip(w) {
-                    if pc.is_none() && w.is_some() {
-                        *pc = w;
-                        uncut_forms = true;
+                    let wide = pcurve::exact_pcurves(&uncut, &uses_of(&self.edges, &edge_loops, None)?, fit, Some(d)).map_err(|e| e.to_string())?;
+                    for (l, w) in exact.iter_mut().zip(wide) {
+                        for (pc, w) in l.iter_mut().zip(w) {
+                            if pc.is_none() && w.is_some() {
+                                *pc = w;
+                                uncut_forms = true;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        // On a form of many turns a closed form does not say which turn each of its ends is on:
-        // an arc's two ends came out turns apart. An edge that goes round the axis (an arc, a
-        // helix) takes its pcurve from its own angle, followed ([`wound::pcurve`]); a ruling,
-        // at one angle, keeps its closed form, which the loop's unwinding moves by whole turns.
-        if wound {
-            for (l, given) in edge_loops.iter().zip(exact.iter_mut()) {
-                for (&(e, _), pc) in l.iter().zip(given.iter_mut()) {
-                    if !matches!(self.edges.get(e as usize).map(|x| &x.curve), Some(BCurve::Line { .. })) {
-                        *pc = None;
+                // On a form of many turns a closed form does not say which turn each of its ends is on:
+                // an arc's two ends came out turns apart. An edge that goes round the axis (an arc, a
+                // helix) takes its pcurve from its own angle, followed ([`wound::pcurve`]); a ruling,
+                // at one angle, keeps its closed form, which the loop's unwinding moves by whole turns.
+                if wound {
+                    for (l, given) in edge_loops.iter().zip(exact.iter_mut()) {
+                        for (&(e, _), pc) in l.iter().zip(given.iter_mut()) {
+                            if !matches!(self.edges.get(e as usize).map(|x| &x.curve), Some(BCurve::Line { .. })) {
+                                *pc = None;
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // Without a kernel, a use with neither is refused below with why.
-        let missing = exact.iter().flatten().any(Option::is_none);
-        // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
-        // are: made again on the form, they would have none.
-        let made = match self.trims {
-            _ if (uncut_forms || took_given) && !missing => {
-                Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
-            }
-            // A face that winds round its axis is on a form SMLib's trims hop sheets on.
-            _ if wound && missing => Some(self.wound_pcurves(&label, &edge_loops, &exact)?),
-            Some(trims) if missing => {
-                let domain = match box_on_form {
-                    Some(d) => d,
-                    None => match natural_box(&surface) {
-                        Some(d) => d,
-                        // An unbounded surface (a plane) is bounded where the face is: its
-                        // boundary's box, with room round it.
-                        None => self
-                            .face_extent(fi)?
-                            .and_then(|e| bounded_by(&surface, e, tol))
-                            .ok_or_else(|| unsupported("a face on an unbounded surface without closed-form pcurves"))?,
-                    },
+                // Without a kernel, a use with neither is refused below with why.
+                let missing = exact.iter().flatten().any(Option::is_none);
+                // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
+                // are: made again on the form, they would have none.
+                let made = match self.trims {
+                    _ if (uncut_forms || took_given) && !missing => {
+                        Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
+                    }
+                    // A face that winds round its axis is on a form SMLib's trims hop sheets on.
+                    _ if wound && missing => Some(self.wound_pcurves(&label, &edge_loops, &exact)?),
+                    Some(trims) if missing => {
+                        let domain = match box_on_form {
+                            Some(d) => d,
+                            None => match natural_box(&surface) {
+                                Some(d) => d,
+                                // An unbounded surface (a plane) is bounded where the face is: its
+                                // boundary's box, with room round it.
+                                None => self
+                                    .face_extent(fi)?
+                                    .and_then(|e| bounded_by(&surface, e, tol))
+                                    .ok_or_else(|| unsupported("a face on an unbounded surface without closed-form pcurves"))?,
+                            },
+                        };
+                        Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact)?)?)
+                    }
+                    _ => None,
                 };
-                Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact)?)?)
+                let pcs = pcurve::pcurves_within(&surface, &uses_of(&self.edges, &edge_loops, made.as_ref())?, fit, box_on_form)
+                    .map_err(|e| e.to_string())?;
+                (pcs, took_given)
             }
-            _ => None,
         };
-        let mut pcs =
-            pcurve::pcurves_within(&surface, &uses_of(&self.edges, &edge_loops, made.as_ref())?, fit, box_on_form).map_err(|e| e.to_string())?;
         // A spline face's trim that lies far off its edge (the kernel's drop settled on another part
         // of the surface) is made again by following the edge along the surface.
         if form.is_none() {

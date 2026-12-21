@@ -43,15 +43,15 @@
 
 use std::cell::Cell;
 use std::num::NonZeroUsize;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use solidcore::EntityRef;
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::topology::BrepEdit;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
-use solidcore::topology::BrepEdit;
-use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
 use crate::body::Body;
@@ -299,9 +299,116 @@ where
     R: Send,
     F: Fn(T) -> Result<R> + Sync,
 {
+    map_parallel_limited(items, usize::MAX, work)
+}
+
+/// Try independent, read-only calls ahead of their use. A caller that observes work,
+/// profiles or failures needs the original sequence, including where that sequence stops.
+/// If any call fails, discard every speculative answer and restore the caller's diagnostics.
+/// The caller will then make its calls in order and handle any errors at their usual sites.
+pub(crate) fn prefetch_calls<T, R, F>(
+    call: &'static str,
+    items: Vec<T>,
+    limit: usize,
+    work: F,
+) -> Option<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R> + Sync,
+{
+    if cfg!(target_arch = "wasm32")
+        || items.len().min(most_idle()).min(limit) < 2
+        || in_call()
+        || IN_HOOK.with(Cell::get)
+        || crate::fuel::limit(call).is_some()
+        || !crate::cancel::permits_prefetch()
+        || HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    {
+        return None;
+    }
+    #[cfg(feature = "profile")]
+    if PROFILES.with(|p| p.borrow().is_some()) {
+        return None;
+    }
+    #[cfg(test)]
+    if COUNTED.with(Cell::get).is_some() {
+        return None;
+    }
+    static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let request = items.len().min(limit).saturating_sub(1);
+    let slots = GapSlots::take(&USED, (most_idle() / 2).min(16), request)?;
+    let before = failed_so_far();
+    let answers = map_parallel_limited(items, slots.count + 1, work).ok();
+    failure_back(before);
+    answers
+}
+
+// Several independent parts may be converting at once. A face can borrow
+// worker slots but must never wait for them while holding a conversion slot.
+struct GapSlots<'a> {
+    used: &'a std::sync::atomic::AtomicUsize,
+    count: usize,
+}
+
+impl<'a> GapSlots<'a> {
+    fn take(
+        used: &'a std::sync::atomic::AtomicUsize,
+        budget: usize,
+        requested: usize,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let reserve = |n: usize| requested.min(budget.saturating_sub(n));
+        let old = used
+            .fetch_update(Relaxed, Relaxed, |n| {
+                let count = reserve(n);
+                (count != 0).then_some(n + count)
+            })
+            .ok()?;
+        Some(Self {
+            used,
+            count: reserve(old),
+        })
+    }
+}
+
+impl Drop for GapSlots<'_> {
+    fn drop(&mut self) {
+        self.used
+            .fetch_sub(self.count, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gap_prefetch_shares_a_bounded_budget_and_returns_unused_slots() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let used = AtomicUsize::new(0);
+    assert!(GapSlots::take(&used, 0, 1).is_none());
+    let first = GapSlots::take(&used, 6, 5);
+    assert_eq!(used.load(Relaxed), 5);
+    {
+        let second = GapSlots::take(&used, 6, 5);
+        assert_eq!(second.as_ref().map(|s| s.count), Some(1));
+        assert!(GapSlots::take(&used, 6, 1).is_none());
+    }
+    assert_eq!(used.load(Relaxed), 5);
+    drop(first);
+    assert_eq!(used.load(Relaxed), 0);
+}
+
+fn map_parallel_limited<T, R, F>(items: Vec<T>, limit: usize, work: F) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R> + Sync,
+{
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let n = items.len();
-    let workers = n.min(most_idle());
+    let workers = n.min(most_idle()).min(limit);
     #[cfg(feature = "profile")]
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
@@ -356,7 +463,15 @@ where
     std::thread::scope(|scope| {
         for _ in 1..workers {
             // a thread the system refuses leaves its share to the others and this one
-            let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
+            let worker = std::thread::Builder::new();
+            // Use the recommended kernel stack for recursive gap proofs. Keep the
+            // default stack for the existing, uncapped map_parallel callers.
+            let worker = if limit == usize::MAX {
+                worker
+            } else {
+                worker.stack_size(8 << 20)
+            };
+            let _ = worker.spawn_scoped(scope, as_caller);
         }
         // this thread already runs under its own fixes, fuel and stop token: it takes its share
         // as it is (joining its token again would count each poll of a counted token twice)

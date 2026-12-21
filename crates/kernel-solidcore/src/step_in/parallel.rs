@@ -344,7 +344,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                     })
                 };
                 let (mut part, read) = match solidcraft_smlib::stop::token() {
-                    Some(token) => solidcore_ops::cancel::within(&token, read),
+                    Some(token) => solidcore_ops::cancel::within_plain_token(&token, read),
                     None => read(),
                 }?;
                 if let Some(note) = missing_note(&part, &read) {
@@ -406,6 +406,108 @@ pub(super) enum Healed {
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
 pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
+    heal_part(part, item, own, false)
+}
+
+// Work ahead on a large failed source only. The two routines read the original
+// record and edit independent kernel copies. If the tolerance heal keeps a body,
+// its new record always gets its own cusp pass. A helper is never required.
+type TolerancePass = crate::Result<Option<(Body, crate::tolerance_heal::ToleranceHeal)>>;
+type CuspPass = crate::Result<Option<(Body, crate::tolerance_heal::CurveCuspHeal)>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn should_pair(early: bool, has_own: bool, faces: usize, cpus: usize, counted: bool) -> bool {
+    early && has_own && (192..=1024).contains(&faces) && cpus >= 12 && !counted
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn step_early_cusp_work_needs_a_large_checked_source_and_uncounted_budget() {
+    assert!(should_pair(true, true, 192, 12, false));
+    assert!(should_pair(true, true, 1024, 32, false));
+    assert!(!should_pair(false, true, 250, 32, false));
+    assert!(!should_pair(true, false, 250, 32, false));
+    assert!(!should_pair(true, true, 191, 32, false));
+    assert!(!should_pair(true, true, 1025, 32, false));
+    assert!(!should_pair(true, true, 250, 8, false));
+    assert!(!should_pair(true, true, 250, 32, true));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pair_heals(
+    part: &Part, own: Option<&crate::CheckFailure>, early: bool,
+) -> (TolerancePass, Option<CuspPass>) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use solidcraft_smlib::stop;
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    let first = || crate::tolerance_heal::heal_given_check(&part.body, own);
+    if !should_pair(
+        early, own.is_some(), part.face_origin.len(),
+        std::thread::available_parallelism().map_or(1, usize::from),
+        stop::token().is_some_and(|t| t.polls().is_some()),
+    ) || stopped()
+        || BUSY.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err()
+    {
+        return (first(), None);
+    }
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) { BUSY.fetch_sub(1, Relaxed); }
+    }
+    let _slot = Slot;
+    let scope = crate::validation::current();
+    let watch = crate::watch::current();
+    let trace = solidcraft_smlib::trace::current();
+    let held = crate::tolerance_heal::held_current();
+    let parent = stop::current();
+    std::thread::scope(|group| {
+        struct Cancel(stop::Stop);
+        impl Drop for Cancel {
+            fn drop(&mut self) { self.0.stop(); }
+        }
+        let cancel = Cancel(stop::Stop::new());
+        let token = cancel.0.clone();
+        let child = crate::par::kernel_thread("step-early-cusps").spawn_scoped(group, move || {
+            let work = || {
+                let _span = solidcraft_profile::span("import", "step.cusp_candidate");
+                crate::guard("STEP early cusp heal", || {
+                    crate::tolerance_heal::heal_curve_cusps_given_check(&part.body, own)
+                })
+            };
+            crate::tolerance_heal::within_held(held, || crate::watch::scoped(watch, || {
+                solidcraft_smlib::trace::scoped(trace, || stop::scoped(parent, || {
+                    token.within(|| crate::validation::within(scope, work))
+                }))
+            }))
+        });
+        let result = first();
+        let Ok(child) = child else { return (result, None) };
+        let unchanged = matches!(&result, Ok(None)) && !stopped();
+        if !unchanged {
+            cancel.0.stop();
+        }
+        let answer = child.join();
+        let next = match answer {
+            Ok(Ok(ok)) if unchanged && !stopped() => {
+                let _span = solidcraft_profile::span("import", "step.cusp_used");
+                Some(Ok(ok))
+            }
+            _ => None,
+        };
+        (result, next)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pair_heals(
+    part: &Part, own: Option<&crate::CheckFailure>, _early: bool,
+) -> (TolerancePass, Option<CuspPass>) {
+    (crate::tolerance_heal::heal_given_check(&part.body, own), None)
+}
+
+// An early attempt must not substitute a partially successful heal after a later stage
+// failed. The ordinary run decides what to keep and reports any error in its usual place.
+fn heal_part(part: &Part, item: u64, own: Option<&crate::CheckFailure>, early: bool) -> Healed {
     let mut current_body = part.body.clone();
     let mut current_origin = part.face_origin.clone();
     let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
@@ -413,7 +515,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     let mut latest_check: Option<crate::CheckFailure> = own.cloned();
     let mut any_kept = false;
 
-    match crate::tolerance_heal::heal_given_check(&current_body, own) {
+    let (tolerance, cusp) = pair_heals(part, own, early);
+    match tolerance {
         Ok(Some((body, heal))) => {
             let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                 return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
@@ -433,7 +536,10 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     }
 
     if !any_kept || latest_check.is_some() {
-        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
+        let cusp = cusp.filter(|_| !any_kept).unwrap_or_else(|| {
+            crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref())
+        });
+        match cusp {
             Ok(Some((body, cusp))) => {
                 let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                     return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
@@ -455,7 +561,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
             Ok(None) => {}
             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
             Err(e) => {
-                if !any_kept {
+                if early || !any_kept {
                     return Healed::CouldNotRun(e);
                 }
                 if matches!(e, KernelError::Internal(_)) {
@@ -490,13 +596,13 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
             Ok(crate::tolerance_heal::SeamHealOutcome::Unchanged) => {}
             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
             Err(e @ KernelError::Internal(_)) => {
-                if !any_kept {
+                if early || !any_kept {
                     return Healed::CouldNotRun(e);
                 }
                 log::warn!(target: "step", "the periodic-seam heal of item #{item} failed after earlier heal: {e}");
             }
             Err(e) => {
-                if !any_kept {
+                if early || !any_kept {
                     return Healed::CouldNotRun(e);
                 }
                 log::debug!(target: "step", "the periodic-seam heal of item #{item} could not run after earlier heal: {e}");
@@ -623,32 +729,50 @@ fn renumbered() -> Failure {
     Failure { read: false, msg: "not supported yet: SMLib renumbered the solid's faces".into() }
 }
 
+/// The numbering probe and the body use the same canonical export. If the probe fails,
+/// the reader still tries to build the body once, checking its faces individually as before.
+/// The flag says whether the first export succeeded and can supply the numbering.
+pub(super) fn export_for_step<T, E: std::fmt::Display>(mut export: impl FnMut() -> Result<T, E>) -> Result<(T, bool), E> {
+    match export() {
+        Ok(value) => Ok((value, true)),
+        Err(e) => {
+            log::debug!(target: "smlib", "no order for an operand: {e}");
+            export().map(|value| (value, false))
+        }
+    }
+}
+
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let span = solidcraft_profile::span("kernel", "smlib_record_ordered");
+    let brep = crate::native::smlib_record_with(record, enclosing_first).map_err(failed)?;
+    let ((canonical, body_order, prepared, exported), first) =
+        export_for_step(|| brep.to_native_prepared()).map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let numbering = if first { crate::native::numbering_from_export(record, &canonical, &body_order) } else { None };
+    drop(span);
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
         body.smlib.keep(prepared, body.smlib.releases());
     }
-    // SMLib's face i is the record's `smlib_order` face and the body's `body_order` face (an
+    // SMLib's face i is the record's `record_faces` face and the body's `body_order` face (an
     // empty order is the same one).
     // SMLib's export may number the edges and vertices otherwise than the record (a surface model
     // whose open shell uses faces against their surfaces beside closed shells: SMLib walks those
     // faces as their surfaces face). An import still lists SMLib's faces in the record's order;
     // that is taken where each face is checked to be the record's face it would be.
-    let smlib_order = match smlib_order {
-        Some(order) => order,
-        None if faces_in_record_order(record, body.record(), &body_order.faces) => Default::default(),
+    let record_faces: &[usize] = match numbering {
+        Some(crate::native::Numbering::Canonical) => &body_order.faces,
+        Some(crate::native::Numbering::Smlib) => &[],
+        None if faces_in_record_order(record, body.record(), &body_order.faces) => &[],
         None => return Err(renumbered()),
     };
     let at = |order: &[usize], i: usize| if order.is_empty() { Some(i) } else { order.get(i).copied() };
     let faces = brep.counts().map_err(|e| failed(KernelError::Failed(format!("SMLib: {e}"))))?[0];
     let mut of_record = vec![usize::MAX; body.face_count()];
     for i in 0..faces {
-        match (at(&body_order.faces, i).and_then(|b| of_record.get_mut(b)), at(&smlib_order.faces, i).filter(|r| *r < record.faces.len())) {
+        match (at(&body_order.faces, i).and_then(|b| of_record.get_mut(b)), at(record_faces, i).filter(|r| *r < record.faces.len())) {
             (Some(slot), Some(r)) => *slot = r,
             _ => return Err(renumbered()),
         }
@@ -877,16 +1001,317 @@ struct QueuedJob {
     order: usize,
     item: u64,
     job: Job,
+    check_before_publish: bool,
     reply: std::sync::mpsc::Sender<Prepared>,
+}
+
+/// A source operation can outlive the scoped conversion workers. Until conversion ends the
+/// worker that handed it off yields its lane to it. The ordinary heal takes over the join.
+#[cfg(not(target_arch = "wasm32"))]
+struct EarlyHeal {
+    source: Arc<Part>,
+    placement: M4,
+    placed: Body,
+    failed: crate::CheckFailure,
+    own: crate::CheckFailure,
+    stop: solidcraft_smlib::stop::Stop,
+    thread: Option<std::thread::JoinHandle<Option<Healed>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EarlyHeal {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.stop.stop();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One import only. The map identifies an attempt, never the result's applicability.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct EarlyHeals {
+    pending: Mutex<std::collections::HashMap<u64, EarlyHeal>>,
+    limit: usize,
+    parent: Option<solidcraft_smlib::stop::Stop>,
+    held: Option<bool>,
+    #[cfg(test)]
+    pub(super) used: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stopped() -> bool {
+    crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EarlyHeals {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+    fn new(workers: usize) -> Self {
+        Self {
+            pending: Mutex::default(),
+            limit: (workers / 2).clamp(1, 8),
+            parent: solidcraft_smlib::stop::current(),
+            held: crate::tolerance_heal::held_current(),
+            #[cfg(test)]
+            used: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn running(&self) -> usize {
+        self.pending.lock().map_or(0, |tasks| tasks.values().filter(|t| t.thread.as_ref().is_some_and(|h| !h.is_finished())).count())
+    }
+
+    fn start(&self, item: u64, placement: M4, placed: &Body, source: &Arc<Part>, failed: crate::CheckFailure) {
+        if stopped() || self.pending.lock().is_ok_and(|tasks| tasks.contains_key(&item)) {
+            return;
+        }
+        // A failed non-identity placement says nothing about the source. Use the source
+        // record's own complete check, just as checks::heal_item does.
+        let own = if placement == IDENTITY {
+            failed.clone()
+        } else {
+            let _span = solidcraft_profile::span("import", "step.own_check_ahead");
+            let Ok(crate::validation::Checked::Failed(own)) =
+                crate::guard("STEP early source check", || crate::validation::failing_check(&source.body))
+            else {
+                return;
+            };
+            own
+        };
+        if stopped() {
+            return;
+        }
+        let Ok(mut tasks) = self.pending.lock() else { return };
+        if tasks.contains_key(&item)
+            || tasks.len() >= super::MAX_WINDOW
+            || tasks.values().filter(|t| t.thread.as_ref().is_some_and(|h| !h.is_finished())).count() >= self.limit
+        {
+            return;
+        }
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let (parent, token, held) = (self.parent.clone(), stop.clone(), self.held);
+        let (part, failure) = (source.clone(), own.clone());
+        let scope = crate::validation::current();
+        let watch = crate::watch::current();
+        let trace = solidcraft_smlib::trace::current();
+        let run = move || {
+            let work = || {
+                if stopped() {
+                    return None;
+                }
+                let _span = solidcraft_profile::span("import", "step.heal_ahead").arg("item", format_args!("#{item}"));
+                let healed = crate::guard("STEP early heal", || Ok(heal_part(&part, item, Some(&failure), true))).ok()?;
+                if !crate::validation::settled(&part.body) || !matches!(healed, Healed::Kept(..) | Healed::NotKept) {
+                    return None;
+                }
+                Some(healed)
+            };
+            crate::tolerance_heal::within_held(held, || {
+                crate::watch::scoped(watch, || {
+                    solidcraft_smlib::trace::scoped(trace, || {
+                        solidcraft_smlib::stop::scoped(parent, || token.within(|| crate::validation::within(scope, work)))
+                    })
+                })
+            })
+        };
+        let Ok(thread) = crate::par::kernel_thread("step-early-heal").spawn(run) else { return };
+        tasks.insert(item, EarlyHeal { source: source.clone(), placement, placed: placed.clone(), failed, own, stop, thread: Some(thread) });
+        drop(tasks);
+        // A normal queue shutdown stops this worker's token, not this import's heal.
+        // The import's own stop token remains linked to the helper for its whole lifetime.
+        while !stopped()
+            && self.pending.lock().is_ok_and(|tasks| tasks.get(&item).and_then(|t| t.thread.as_ref()).is_some_and(|thread| !thread.is_finished()))
+        {
+            std::thread::sleep(Self::POLL);
+        }
+    }
+
+    pub(super) fn take(
+        &self,
+        item: u64,
+        jobs: &[super::checks::Job],
+        outcomes: &[super::checks::Outcome],
+        of: &[usize],
+        own: &crate::CheckFailure,
+    ) -> Option<Healed> {
+        let mut attempt = self.pending.lock().ok()?.remove(&item)?;
+        let first = jobs.get(*of.first()?)?;
+        if stopped() || first.item != item || !Arc::ptr_eq(&first.source, &attempt.source) || *own != attempt.own {
+            return None;
+        }
+        let same = of.iter().any(|&k| {
+            let Some(job) = jobs.get(k) else { return false };
+            job.item == item
+                && Arc::ptr_eq(&job.source, &attempt.source)
+                && same_placement(&job.m, &attempt.placement)
+                && Arc::ptr_eq(&job.body.known, &attempt.placed.known)
+                && matches!(outcomes.get(k), Some(super::checks::Outcome::NeedsRepair(f)) if *f == attempt.failed)
+        });
+        if !same {
+            return None;
+        }
+        let joined = {
+            let _span = solidcraft_profile::span("import", "step.heal_ahead_wait");
+            while !attempt.thread.as_ref()?.is_finished() {
+                if stopped() {
+                    return None;
+                }
+                std::thread::sleep(Self::POLL);
+            }
+            attempt.thread.take()?.join().ok()??
+        };
+        if stopped() || attempt.stop.is_stopped() {
+            return None;
+        }
+        let _span = solidcraft_profile::span("import", "step.heal_ahead_used");
+        #[cfg(test)]
+        self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(joined)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    pub(super) fn discard_remaining(&self) {
+        let mut tasks = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unused = std::mem::take(&mut *tasks);
+        drop(tasks);
+        for task in unused.values() {
+            task.stop.stop();
+        }
+        drop(unused);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EarlyHeals {
+    fn drop(&mut self) {
+        self.discard_remaining();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct EarlySource {
+    earlier: Arc<EarlyHeals>,
+    item: u64,
+    placement: M4,
+    part: Arc<Part>,
+    before_publish: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_placement(a: &M4, b: &M4) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
+}
+
+/// Only suppress a second speculative offer for the very same first placement. Weak
+/// references must not extend the lifetime of a part or of its cached check.
+#[cfg(not(target_arch = "wasm32"))]
+struct Offered {
+    part: std::sync::Weak<Part>,
+    known: std::sync::Weak<Mutex<crate::validation::Known>>,
+    placement: M4,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct EarlyCheck {
+    body: Body,
+    #[cfg(not(target_arch = "wasm32"))]
+    source: Option<EarlySource>,
 }
 
 #[derive(Default)]
 struct SharedQueue {
     queued: Vec<QueuedJob>,
+    // Handles share the prepared record, form and complete check with the eventual reader.
+    checks: Vec<(u64, EarlyCheck)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    offered: std::collections::HashMap<u64, Offered>,
+    #[cfg(not(target_arch = "wasm32"))]
+    early: Option<Arc<EarlyHeals>>,
     closed: bool,
 }
 
 impl SharedQueue {
+    fn offer_check(&mut self, weight: u64, job: &super::checks::Job) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mark) = self.offered.remove(&job.item)
+            && mark.part.ptr_eq(&Arc::downgrade(&job.source))
+            && mark.known.ptr_eq(&Arc::downgrade(&job.body.known))
+            && same_placement(&mark.placement, &job.m)
+        {
+            return;
+        }
+        self.offer(weight, &job.body, job.item, &job.m, &job.source, false);
+    }
+
+    // A long earlier item may delay ordered publication for minutes. Offer the completed
+    // first placement to the existing idle workers before waking the reader. This function
+    // only retains handles under the queue lock. SMLib refusal and validation run outside.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn offer_prepared(&mut self, queued: &QueuedJob, made: &Made) -> bool {
+        if self.closed
+            || self.early.is_none()
+            || !queued.check_before_publish
+            || self.offered.len() >= 2 * super::MAX_WINDOW
+            || self.offered.contains_key(&queued.item)
+            || !matches!(&queued.job.source, Source::Item { item, .. } if *item == queued.item)
+            || made.read.is_none()
+            || made.part.refused.is_some()
+            || made.body.is_mesh()
+        {
+            return false;
+        }
+        let m = &queued.job.placement;
+        if !self.offer(queued.weight, &made.body, queued.item, m, &made.part, true) {
+            return false;
+        }
+        self.offered.insert(queued.item, Offered { part: Arc::downgrade(&made.part), known: Arc::downgrade(&made.body.known), placement: *m });
+        true
+    }
+
+    // Keep at most one window of handles and favour expensive checks. Dropped candidates
+    // take the normal path once the conversion is complete, as do checks that never started.
+    fn offer(&mut self, weight: u64, body: &Body, item: u64, placement: &M4, part: &Arc<Part>, before_publish: bool) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (item, placement, part, before_publish);
+        let make = || EarlyCheck {
+            body: body.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            source: self.early.as_ref().map(|early| EarlySource {
+                earlier: early.clone(),
+                item,
+                placement: *placement,
+                part: part.clone(),
+                before_publish,
+            }),
+        };
+        if self.checks.len() < super::MAX_WINDOW {
+            self.checks.push((weight, make()));
+        } else if let Some(lightest) = self.checks.iter_mut().min_by_key(|entry| entry.0)
+            && weight > lightest.0
+        {
+            *lightest = (weight, make());
+        } else {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn idle_check(&mut self) -> Option<EarlyCheck> {
+        if self.closed || !self.queued.is_empty() {
+            return None;
+        }
+        let best = self.checks.iter().enumerate().max_by_key(|(_, entry)| entry.0)?.0;
+        Some(self.checks.swap_remove(best).1)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn pop_heaviest(&mut self) -> Option<QueuedJob> {
         let best = self
@@ -913,7 +1338,10 @@ pub(super) struct Queue {
     shared: Arc<(Mutex<SharedQueue>, Condvar)>,
     pending: std::collections::HashMap<u64, std::sync::mpsc::Receiver<Prepared>>,
     submitted: std::collections::HashSet<u64>,
-    weights: std::collections::HashMap<u64, u64>,
+    /// Conversion weight and first occurrence in the remaining plan, before weight sorting.
+    weights: std::collections::HashMap<u64, (u64, usize)>,
+    /// First published check job not offered to idle workers, or none for a shared read.
+    next_check: Option<usize>,
     seeded: bool,
     workers: usize,
     next: usize,
@@ -933,6 +1361,7 @@ impl Queue {
             pending: Default::default(),
             submitted: Default::default(),
             weights: Default::default(),
+            next_check: None,
             seeded: false,
             workers,
             next: first,
@@ -951,17 +1380,52 @@ impl Queue {
         self.pending.len()
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn run_idle_check_for_test(&self) -> bool {
+        let Some(body) = self.shared.0.lock().ok().and_then(|mut queue| queue.idle_check()) else { return false };
+        precheck(&body);
+        true
+    }
+
+    /// Finish one queued conversion with the reader deliberately paused before publication.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn complete_for_test(&self, ex: &Exchange) -> bool {
+        let Some(queued) = self.shared.0.lock().ok().and_then(|mut q| q.pop_heaviest()) else { return false };
+        let made = guarded_prepare(ex, &queued.job);
+        offer_completed(&self.shared, &queued, &made);
+        queued.reply.send(made).is_ok()
+    }
+
+    /// Full native reads only. Leave custom rigor and retry scopes untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_ahead(&mut self, heal: bool) -> Option<Arc<EarlyHeals>> {
+        if self.workers <= 1 || crate::rigor::rigor() != crate::rigor::Rigor::Certified || crate::rigor::retry_follows() {
+            return None;
+        }
+        self.next_check = Some(0);
+        let mut queue = self.shared.0.lock().ok()?;
+        queue.early = heal.then(|| Arc::new(EarlyHeals::new(self.workers)));
+        queue.early.clone()
+    }
+
     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
         let Some(p) = reader.plan.get(plan_idx) else { return };
         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
             return;
         }
-        let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
+        let entry = self.weights.get(&p.item);
+        let weight = entry.map_or_else(|| item_weight(&reader.ex, p.item), |&(weight, _)| weight);
         let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
+        let check_before_publish = self.next_check.is_some()
+            && reader.check_parts
+            && entry.is_some_and(|&(_, first)| first == plan_idx)
+            && reader.batches.get(p.batch).is_some()
+            && placement.iter().flatten().all(|x| x.is_finite())
+            && !reader.modelling_checked.contains(&(p.item, super::check_class(&placement)));
         let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);
-        batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });
+        batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, check_before_publish, reply: send });
     }
 
     pub fn fill(&mut self, reader: &super::Reader) {
@@ -1006,7 +1470,7 @@ impl Queue {
                     Some(None) => return,
                     None => item_weight(ex, item),
                 };
-                self.weights.insert(item, weight);
+                self.weights.insert(item, (weight, idx));
                 heavy.push((idx, item, weight));
             }
             self.seeded = true;
@@ -1031,12 +1495,19 @@ impl Queue {
             self.next += 1;
             self.enqueue_plan_index(reader, plan_idx, &mut batch);
         }
-        if !batch.is_empty() {
+        let checks = self.next_check.and_then(|start| reader.check_jobs.get(start..)).unwrap_or_default();
+        if !batch.is_empty() || !checks.is_empty() {
             let (lock, cvar) = &*self.shared;
             if let Ok(mut shared) = lock.lock()
                 && !shared.closed
             {
                 shared.queued.extend(batch);
+                for job in checks {
+                    shared.offer_check(self.weights.get(&job.item).map_or(0, |&(weight, _)| weight), job);
+                }
+                if self.next_check.is_some() {
+                    self.next_check = Some(reader.check_jobs.len());
+                }
                 cvar.notify_all();
             }
         }
@@ -1066,6 +1537,134 @@ fn guarded_prepare(ex: &Exchange, job: &Job) -> Prepared {
         .unwrap_or_else(|_| Err(Failure { read: false, msg: "STEP body worker panicked".into() }))
 }
 
+// A long failed instance check can be followed by another equally long check of
+// the source. Only a settled source result is reusable. Never infer it from the instance.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_check_eligible(prepared: bool, distinct: bool, faces: usize, workers: usize, counted: bool) -> bool {
+    prepared && distinct && (192..=1024).contains(&faces) && workers >= 12 && !counted
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn step_early_source_check_avoids_identity_small_and_budgeted_work() {
+    assert!(source_check_eligible(true, true, 192, 12, false));
+    assert!(!source_check_eligible(false, true, 192, 12, false));
+    assert!(!source_check_eligible(true, false, 192, 12, false));
+    assert!(!source_check_eligible(true, true, 191, 12, false));
+    assert!(!source_check_eligible(true, true, 1025, 12, false));
+    assert!(!source_check_eligible(true, true, 192, 11, false));
+    assert!(!source_check_eligible(true, true, 192, 12, true));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_placement(candidate: &EarlyCheck) -> crate::Result<crate::validation::Checked> {
+    use solidcraft_smlib::stop;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::mpsc;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let check = || crate::guard("STEP early check", || crate::validation::failing_check(&candidate.body));
+    let Some(source) = &candidate.source else { return check() };
+    if !source_check_eligible(
+        source.before_publish,
+        source.placement != IDENTITY && !Arc::ptr_eq(&candidate.body.known, &source.part.body.known),
+        source.part.face_origin.len(),
+        source.earlier.limit * 2, // At most half the available workers are allowed to heal.
+        stop::token().is_some_and(|t| t.polls().is_some()),
+    ) || stopped() || source.part.body.known.lock().is_ok_and(|known| known.check.is_some()) {
+        return check();
+    }
+    let scope = crate::validation::current();
+    let watch = crate::watch::current();
+    let trace = solidcraft_smlib::trace::current();
+    let parent = stop::current();
+    let held = crate::tolerance_heal::held_current();
+    std::thread::scope(|group| {
+        struct Cancel(stop::Stop);
+        impl Drop for Cancel {
+            fn drop(&mut self) { self.0.stop(); }
+        }
+        let cancel = Cancel(stop::Stop::new());
+        let token = cancel.0.clone();
+        let (signal, ready) = mpsc::channel::<()>();
+        let child = crate::par::kernel_thread("step-long-source").spawn_scoped(group, move || {
+            // Short checks wake the timer without touching any geometry. Limit extra kernel
+            // work across concurrent readers. If this attempt does not complete, start()
+            // still uses failing_check on the source by the original path.
+            if !matches!(ready.recv_timeout(std::time::Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout))
+                || ACTIVE.fetch_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).is_err()
+            {
+                return;
+            }
+            struct Slot;
+            impl Drop for Slot {
+                fn drop(&mut self) { ACTIVE.fetch_sub(1, Relaxed); }
+            }
+            let _slot = Slot;
+            let work = || {
+                if stopped() || source.part.body.known.lock().is_ok_and(|known| known.check.is_some()) {
+                    return;
+                }
+                let _span = solidcraft_profile::span("import", "step.long_source_check");
+                let _ = crate::guard("STEP parallel source check", || crate::validation::failing_check(&source.part.body));
+            };
+            crate::tolerance_heal::within_held(held, || crate::watch::scoped(watch, || {
+                solidcraft_smlib::trace::scoped(trace, || stop::scoped(parent, || {
+                    token.within(|| crate::validation::within(scope, work))
+                }))
+            }));
+        });
+        let result = check();
+        drop(signal);
+        if let Ok(child) = child {
+            if !matches!(&result, Ok(crate::validation::Checked::Failed(_))) || stopped() {
+                cancel.0.stop();
+            }
+            let _ = child.join();
+        }
+        result
+    })
+}
+
+/// Warm exactly the placed body's complete check. Only a completed SMLib report is kept
+/// in Body::known, shared with checks::Job. A panic, stop or kernel error leaves the check
+/// to the ordinary run, which still owns all progress, job counts, healing and warnings.
+#[cfg(not(target_arch = "wasm32"))]
+fn precheck(candidate: &EarlyCheck) {
+    if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return;
+    }
+    let result = solidcraft_profile::scope("import", "step.check_ahead", || {
+        let _ready = candidate
+            .source
+            .as_ref()
+            .filter(|s| s.before_publish)
+            .map(|source| solidcraft_profile::span("import", "step.check_prepared").arg("item", format_args!("#{}", source.item)));
+        // failing_check rejects a mesh or a refused SMLib form before checking. The reader
+        // still owns that refusal and all warning order, class counts and final placement tests.
+        check_placement(candidate)
+    });
+    if let Ok(crate::validation::Checked::Failed(failure)) = result
+        && let Some(source) = &candidate.source
+    {
+        source.earlier.start(source.item, source.placement, &candidate.body, &source.part, failure);
+    }
+}
+
+/// Register before sending the reply so the reader cannot race this offer. No kernel work,
+/// polling or waiting for a check takes place while holding the queue lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn offer_completed(shared: &(Mutex<SharedQueue>, Condvar), queued: &QueuedJob, made: &Prepared) {
+    if queued.check_before_publish
+        && let Ok(body) = made
+        && !stopped()
+        && let Ok(mut pending) = shared.0.lock()
+        && pending.offer_prepared(queued, body)
+        && pending.queued.is_empty()
+    {
+        shared.1.notify_all();
+    }
+}
+
 /// A pool scoped to one complete desktop read. File order is imposed by the receiving reader.
 /// Closing the queue ends every worker. Cancelled reads discard queued jobs without running them.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1078,8 +1677,8 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
     let watch = crate::watch::current();
     #[cfg(test)]
     let dispatched = Arc::new(Mutex::new(Vec::new()));
-    let run_jobs = || {
-        loop {
+    let run_jobs = |can_check: bool| {
+        'worker: loop {
             // Release the lock before preparing the body, so every worker can take a job.
             let next = {
                 let (lock, cvar) = &*shared;
@@ -1090,6 +1689,11 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                     }
                     if guard.closed {
                         break None;
+                    }
+                    if can_check && let Some(body) = guard.idle_check() {
+                        drop(guard);
+                        precheck(&body);
+                        continue 'worker;
                     }
                     match cvar.wait(guard) {
                         Ok(next_guard) => guard = next_guard,
@@ -1107,13 +1711,16 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
             } else {
                 guarded_prepare(ex, &queued.job)
             };
+            offer_completed(&shared, &queued, &made);
             let _ = queued.reply.send(made);
         }
     };
-    let work = || {
+    let work = |can_check| {
         crate::watch::scoped(watch.clone(), || {
             solidcraft_smlib::trace::scoped(traced.clone(), || {
-                solidcraft_smlib::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
+                solidcraft_smlib::stop::scoped(parent.clone(), || {
+                    stop.within(|| crate::validation::within(validation.clone(), || run_jobs(can_check)))
+                })
             })
         })
     };
@@ -1127,12 +1734,21 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                 if let Ok(mut guard) = self.shared.0.lock() {
                     guard.closed = true;
                     guard.queued.clear();
+                    guard.checks.clear();
                     self.shared.1.notify_all();
                 }
                 self.stop.stop();
             }
         }
-        let started = (0..count.min(workers())).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
+        // Always reserve at least one conversion worker, even when some spawns fail.
+        let lanes = count.min(workers());
+        let mut started = 0;
+        for _ in 0..lanes {
+            let can_check = started >= (lanes / 4).max(1);
+            if crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, move || work(can_check)).is_ok() {
+                started += 1;
+            }
+        }
         if started == 0 {
             read(None);
         } else {
@@ -1142,6 +1758,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                 pending: Default::default(),
                 submitted: Default::default(),
                 weights: Default::default(),
+                next_check: None,
                 seeded: false,
                 workers: started,
                 next: first,

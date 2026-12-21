@@ -55,6 +55,7 @@ use crate::curve::line::Line;
 use crate::curve::tangent_field::TangentFieldCurve;
 use crate::geom::extent1d::Extent1d;
 use crate::math::{Point3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, SurfParamType};
 use crate::nurbs::crv_basic::Curve as Nurbs;
 use crate::nurbs::knots::MAX_DEGREE;
@@ -1665,10 +1666,10 @@ impl<'a> Celled<'a> {
 /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
 /// is halved like any other.
 fn centred(
-    first: &Curve,
+    p_curve: &Celled<'_>,
     a: [f64; 2],
     ar: Ivl,
-    second: &Curve,
+    q_curve: &Celled<'_>,
     b: [f64; 2],
     br: Ivl,
 ) -> Result<f64> {
@@ -1679,7 +1680,6 @@ fn centred(
     };
     let da = Ivl::from(a[1]) - Ivl::from(a[0]);
     let db = Ivl::from(b[1]) - Ivl::from(b[0]);
-    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
     let cell = |s0: f64, s1: f64| -> Result<(f64, bool)> {
         let s = Ivl::new(s0, s1);
         let (x, y) = (mapped(a, s, ar), mapped(b, s, br));
@@ -1749,13 +1749,86 @@ fn centred(
     Ok(upper)
 }
 
+/// For validated curves sharing a positive rational basis and the same parameter,
+/// the difference is a convex combination of dehomogenized control-point differences.
+/// The bound applies on every subinterval, and proves identity exactly.
+fn common_basis_bound(x: &Nurbs, y: &Nurbs) -> Result<Option<f64>> {
+    if x.degree() != y.degree()
+        || x.knots() != y.knots()
+        || !x.cpts().iter().zip(y.cpts()).all(|(p, q)| p.w == q.w)
+    {
+        return Ok(None);
+    }
+    let mut upper = 0.0_f64;
+    for (&p, &q) in x.cpts().iter().zip(y.cpts()) {
+        let p = homogeneous(p)?;
+        let q = homogeneous(q)?;
+        let delta = difference(
+            [at(&p, 0)?, at(&p, 1)?, at(&p, 2)?],
+            [at(&q, 0)?, at(&q, 1)?, at(&q, 2)?],
+        );
+        let w = at(&p, 3)?;
+        upper = upper.max(norm(delta.map(|d| {
+            if d == Ivl::from(0.0) {
+                d
+            } else {
+                d / w
+            }
+        }))?);
+    }
+    Ok(Some(upper))
+}
+
+/// Maximum of [`curves`] over the positive spans of a pair of trims. The first span
+/// checks both splines' complete storage. Subsequent spans still check each parameter
+/// range, and retain their own subdivision budget when the bases differ.
+pub(crate) fn spline_span_gap(
+    first: &BSplineCurve,
+    second: &BSplineCurve,
+    cuts: &[f64],
+) -> Result<f64> {
+    let mut spans = cuts.windows(2).filter_map(|w| match *w {
+        [a, b] if a < b => Some([a, b]),
+        _ => None,
+    });
+    let Some(a) = spans.next() else {
+        return Ok(0.0);
+    };
+    let ar = checked_range(a)?;
+    let x = first
+        .gw_nurb()
+        .ok_or_else(|| invalid("missing spline data"))?;
+    let y = second
+        .gw_nurb()
+        .ok_or_else(|| invalid("missing spline data"))?;
+    validate(x, ar)?;
+    validate(y, ar)?;
+    let remaining = spans.map(|span| -> Result<_> {
+        let range = checked_range(span)?;
+        validate_range(x, range)?;
+        validate_range(y, range)?;
+        Ok((span, range))
+    });
+    if let Some(upper) = common_basis_bound(x, y)? {
+        for next in remaining {
+            next?;
+        }
+        return Ok(upper);
+    }
+    let p = Celled::Spline(x, spline_data(x)?);
+    let q = Celled::Spline(y, spline_data(y)?);
+    let mut upper = 0.0_f64;
+    for next in core::iter::once(Ok((a, ar))).chain(remaining) {
+        let (span, range) = next?;
+        upper = upper.max(centred(&p, span, range, &q, span, range)?);
+    }
+    Ok(upper)
+}
+
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
-    // With a common positive rational basis the difference is a convex combination
-    // of the dehomogenized control-point differences. This also proves identity
-    // exactly, without subtracting independently widened position boxes.
     if a == b {
         if let (CurveKind::Conic(x), CurveKind::Conic(y)) = (first.kind(), second.kind()) {
             if let Some(bound) = conic_difference(x, y, ar)? {
@@ -1774,27 +1847,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
         if let (Some(x), Some(y)) = (x, y) {
             validate(x, ar)?;
             validate(y, br)?;
-            if x.degree() == y.degree()
-                && x.knots() == y.knots()
-                && x.cpts().iter().zip(y.cpts()).all(|(p, q)| p.w == q.w)
-            {
-                let mut upper = 0.0_f64;
-                for (&p, &q) in x.cpts().iter().zip(y.cpts()) {
-                    let p = homogeneous(p)?;
-                    let q = homogeneous(q)?;
-                    let delta = difference(
-                        [at(&p, 0)?, at(&p, 1)?, at(&p, 2)?],
-                        [at(&q, 0)?, at(&q, 1)?, at(&q, 2)?],
-                    );
-                    let w = at(&p, 3)?;
-                    upper = upper.max(norm(delta.map(|d| {
-                        if d == Ivl::from(0.0) {
-                            d
-                        } else {
-                            d / w
-                        }
-                    }))?);
-                }
+            if let Some(upper) = common_basis_bound(x, y)? {
                 return Ok(upper);
             }
         }
@@ -1824,7 +1877,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             )
         })
     {
-        return centred(first, a, ar, second, b, br);
+        return centred(&Celled::of(first), a, ar, &Celled::of(second), b, br);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.
@@ -1871,7 +1924,6 @@ mod tests {
     use super::*;
     use crate::curve::crv_in_volume::CrvInVolume;
     use crate::geom::transform::Transform;
-    use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::volume::{Volume, VolumeKind};
     use crate::{Kernel, Vec3};
 
@@ -2001,6 +2053,68 @@ mod tests {
 
     fn cp(x: f64, y: f64, w: f64) -> CPoint {
         CPoint { x, y, z: 0.0, w }
+    }
+
+    /// The former trim loop is the oracle, including its handling of empty spans,
+    /// the first refusal and the precise bits of a successful upper bound.
+    fn compare_trim_spans(a: &Curve, b: &Curve, cuts: &[f64]) -> usize {
+        let old = || -> Result<f64> {
+            let mut upper = 0.0_f64;
+            for pair in cuts.windows(2) {
+                let &[lo, hi] = pair else { continue };
+                if lo < hi {
+                    upper = upper.max(curves(a, [lo, hi], b, [lo, hi])?);
+                }
+            }
+            Ok(upper)
+        };
+        let compare = |result: Result<f64>| result.map(f64::to_bits).map_err(|e| format!("{e:?}"));
+        let expected = compare(old());
+        let (CurveKind::BSpline(x), CurveKind::BSpline(y)) = (a.kind(), b.kind()) else {
+            panic!("expected two spline trims");
+        };
+        let before = whole_spline_reads();
+        let actual = compare(spline_span_gap(x, y, cuts));
+        let reads = whole_spline_reads() - before;
+        assert_eq!(actual, expected, "cuts {cuts:?}");
+        reads
+    }
+
+    #[test]
+    fn spline_span_gap_reuses_the_pair_and_preserves_every_span_bound() {
+        let trim = |dy: f64| {
+            spline(
+                (0..5)
+                    .map(|i| cp(f64::from(i), f64::from(i % 2) + dy, NOW))
+                    .collect(),
+                1,
+                vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            )
+        };
+        let a = trim(0.0);
+        let b = trim(0.125);
+        let c = wave(8, |i| 1.0 + 0.25 * (i % 3) as f64, &[2]);
+        let cuts = [0.0, 1.0, 1.0, 2.0, 2.5, 3.0, 4.0];
+        // Two validation passes. Only differing bases need two data copies.
+        assert_eq!(compare_trim_spans(&a, &a, &cuts), 2);
+        assert_eq!(compare_trim_spans(&a, &b, &cuts), 2);
+        assert_eq!(compare_trim_spans(&a, &c, &cuts), 4);
+        assert_eq!(compare_trim_spans(&a, &c, &[1.0, 1.0, 0.0]), 0);
+    }
+
+    #[test]
+    fn spline_span_gap_preserves_later_refusals_even_with_a_shared_basis() {
+        let a = wave(8, |_| NOW, &[]);
+        let b = wave(6, |_| NOW, &[]);
+        for cuts in [
+            &[0.0, 1.0, 6.0],
+            &[0.0, 1.0, f64::INFINITY],
+            &[-1.0, 0.0, 1.0],
+        ] {
+            compare_trim_spans(&a, &a, cuts);
+        }
+        // Only the second spline ends before the final cut.
+        compare_trim_spans(&a, &b, &[0.0, 1.0, 4.0]);
     }
 
     /// A curve far from the origin whose control points all lie within 1e-9 of (1, 1, 1)

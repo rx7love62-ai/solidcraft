@@ -48,7 +48,7 @@ use super::coincident_edges;
 use super::tolerance_defects::{
     affected_faces, b_spline_of, curve_of, face_incident_edges, grow_plane_domain_for_trim,
     invalid, local_check, midpoint, plane_map, positive, rebind_affected_edges,
-    reset_vertex_gap_caches, within, Healed, GAP_SHARE, MAX_EDGES,
+    reset_vertex_gap_caches, within, Healed, LocalCheck, GAP_SHARE, MAX_EDGES,
 };
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
@@ -207,6 +207,125 @@ fn face_has_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> bool {
     false
 }
 
+/// Splitting a triangular loop can try each of its three corners in both directions.
+/// Each refusal restores the exact snapshot, and the first accepted split ends the
+/// loop. Between attempts only the validation itself can have materialised a trim,
+/// an analytic curve's NURB or one of the gap / UV slots (including a sibling use).
+/// Keep one successful pre-edit check, only for this loop and only when it left all
+/// those inputs intact. The edited candidate is always checked independently.
+#[derive(Default)]
+struct TriangleBefore {
+    input: Option<TriangleInput>,
+    checked: Option<LocalCheck>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+#[derive(PartialEq)]
+struct TriangleInput {
+    faces: Vec<FaceId>,
+    edges: Vec<EdgeId>,
+    slots: Vec<u64>,
+}
+
+impl TriangleInput {
+    fn of(k: &Kernel, b: &Brep, faces: &[FaceId], edges: &[EdgeId]) -> Option<Self> {
+        if !k.memoize_curve_caches
+            || k.cancel_token()
+                .is_some_and(crate::kernel::CancelToken::requires_work_polls)
+            || b.naming() == NamingScheme::Unknown
+            || !faces.iter().all(|&f| {
+                matches!(
+                    crate::topology::trimming_tools::face_uv_curves_present(b, f),
+                    Ok(true)
+                )
+            })
+        {
+            return None;
+        }
+        // Only LocalCheck::regressed_from consumes this check: the failure-class
+        // multiplicities, domain counts and sorted incident edges are independent of
+        // the direction from which the same faces were reached. Keep duplicates.
+        let mut faces = faces.to_vec();
+        faces.sort_unstable();
+        Some(Self {
+            faces,
+            edges: edges.to_vec(),
+            slots: Self::slots(b),
+        })
+    }
+
+    fn slots(b: &Brep) -> Vec<u64> {
+        let ready = |curve: Option<&Curve>| match curve.map(Curve::kind) {
+            None => 0,
+            Some(CurveKind::Line(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
+            Some(CurveKind::Ellipse(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
+            Some(CurveKind::Hyperbola(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
+            Some(CurveKind::Parabola(c)) => 1 + u64::from(c.base().gw_nurb().is_some()),
+            Some(_) => 2,
+        };
+        let mut slots = Vec::new();
+        slots.extend(b.edges().iter().map(|(_, e)| ready(e.curve.as_ref())));
+        for (_, eu) in b.edgeuses().iter() {
+            let (a, z) = (eu.max_edge_face_gap, eu.edge_ccw_edge_gap);
+            slots.extend([
+                ready(eu.uv_trim_curve.as_ref()),
+                a.edgeuse.map_or(u64::MAX, |id| u64::from(id.index())),
+                a.gap_3d.to_bits(),
+                a.edge_t.to_bits(),
+                a.face_uv.x.to_bits(),
+                a.face_uv.y.to_bits(),
+                z.edgeuse0.map_or(u64::MAX, |id| u64::from(id.index())),
+                z.edgeuse1.map_or(u64::MAX, |id| u64::from(id.index())),
+                z.gap_3d.to_bits(),
+                z.edge_t0.to_bits(),
+                z.edge_t1.to_bits(),
+            ]);
+        }
+        for (_, vu) in b.vertexuses().iter() {
+            let (a, z) = (vu.vertex_edge_gap, vu.vertex_face_gap);
+            slots.extend([
+                a.vertexuse.map_or(u64::MAX, |id| u64::from(id.index())),
+                a.gap_3d.to_bits(),
+                a.edge_t.to_bits(),
+                z.vertexuse.map_or(u64::MAX, |id| u64::from(id.index())),
+                z.gap_3d.to_bits(),
+                z.face_uv.x.to_bits(),
+                z.face_uv.y.to_bits(),
+                vu.uv_point.x.to_bits(),
+                vu.uv_point.y.to_bits(),
+            ]);
+        }
+        slots
+    }
+}
+
+impl TriangleBefore {
+    fn check(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        edges: &[EdgeId],
+    ) -> Result<Option<&LocalCheck>> {
+        let input = TriangleInput::of(k, b, faces, edges);
+        if input.is_some() && input == self.input {
+            k.check_cancelled(OP)?;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Ok(self.checked.as_ref());
+        }
+        self.input = None;
+        self.checked = local_check(k, b, faces, edges)?;
+        if self.checked.is_some() {
+            self.input = input.filter(|before| before.slots == TriangleInput::slots(b));
+        }
+        Ok(self.checked.as_ref())
+    }
+}
+
 /// Runs `op` inside a standing snapshot of `b`, verifying `validate_pointers`, zero tolerance
 /// growth, local check non-regression, and no newly introduced loop crossing or missing-seam
 /// sector on `watch_faces`. Rolls `b` back cleanly when `op` returns `Ok(false)` or a check fails.
@@ -216,6 +335,7 @@ fn try_with_rollback<F>(
     extra_edge_tol_cap: f64,
     extra_vertex_tol_cap: f64,
     watch_faces: &[FaceId],
+    triangle: Option<&mut TriangleBefore>,
     op: F,
 ) -> Result<bool>
 where
@@ -226,7 +346,13 @@ where
     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
 
     let before_edges = face_incident_edges(b, watch_faces)?;
-    let before_local = local_check(k, b, watch_faces, &before_edges)?;
+    let fresh;
+    let before_local = if let Some(triangle) = triangle {
+        triangle.check(k, b, watch_faces, &before_edges)?
+    } else {
+        fresh = local_check(k, b, watch_faces, &before_edges)?;
+        fresh.as_ref()
+    };
 
     let mut before_state = Vec::new();
     for &f in watch_faces {
@@ -291,7 +417,7 @@ where
         }
     }
 
-    if let Some(before_local) = before_local.as_ref() {
+    if let Some(before_local) = before_local {
         let live_after_edges: Vec<EdgeId> = before_edges
             .into_iter()
             .filter(|&e| b.edge(e).is_ok())
@@ -329,6 +455,29 @@ fn try_with_rollback_env<F>(
 where
     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
 {
+    try_with_rollback_env_before(
+        k,
+        b,
+        env,
+        [extra_edge_tol_cap, extra_vertex_tol_cap],
+        watch_faces,
+        None,
+        op,
+    )
+}
+
+fn try_with_rollback_env_before<F>(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    [extra_edge_tol_cap, extra_vertex_tol_cap]: [f64; 2],
+    watch_faces: &[FaceId],
+    triangle: Option<&mut TriangleBefore>,
+    op: F,
+) -> Result<bool>
+where
+    F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
+{
     let saved_records = env.records.clone();
     let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
@@ -343,6 +492,7 @@ where
             extra_edge_tol_cap,
             extra_vertex_tol_cap,
             watch_faces,
+            triangle,
             |k, b| op(k, b, &mut *env),
         )
     }));
@@ -1298,7 +1448,7 @@ fn rebuild_degenerate_trims_on_valid_edges(
         else {
             continue;
         };
-        let done = try_with_rollback(k, b, 0.0, 0.0, &faces, |k, b| {
+        let done = try_with_rollback(k, b, 0.0, 0.0, &faces, None, |k, b| {
             remake_trims_certified(k, b, e, &gaps)?;
             for eu in edge::edgeuses(b, e, None, None)? {
                 if is_trim_degenerate(k, b, e, eu)? {
@@ -2269,8 +2419,8 @@ fn try_split_hairpin(
     env: &mut NotifyEnv<'_>,
     face: FaceId,
     loop_id: LoopId,
-    eu_a: EdgeuseId,
-    eu_b: EdgeuseId,
+    [eu_a, eu_b]: [EdgeuseId; 2],
+    mut triangle: Option<&mut TriangleBefore>,
 ) -> Result<Option<(f64, Option<f64>)>> {
     for sides in coincident_edges::split_hairpin_sides(b, face, loop_id, eu_a, eu_b)? {
         let coincident_edges::SplitHairpinSides {
@@ -2334,34 +2484,43 @@ fn try_split_hairpin(
             }
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
-            let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                if let Some(p) = snap_to {
-                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
-                        return Ok(false);
+            let ok = try_with_rollback_env_before(
+                k,
+                b,
+                env,
+                [long_tol, max_v_tol],
+                &watch,
+                triangle.as_deref_mut(),
+                |k, b, env| {
+                    if let Some(p) = snap_to {
+                        if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
+                            return Ok(false);
+                        }
                     }
-                }
-                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-                else {
-                    return Ok(false);
-                };
-                let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
-                else {
-                    return Ok(false);
-                };
-                let live: Vec<FaceId> = watch
-                    .iter()
-                    .copied()
-                    .filter(|&f| b.face(f).is_ok())
-                    .collect();
-                rebind_affected_edges(b, env, &face_incident_edges(b, &live)?)?;
-                if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
-                    collapsed_bound_out = Some(cplan.bound);
-                    delete_face_preserving_edges_in_edit(k, b, env, face)?;
-                    apply_three_face_stitch(k, b, env, cplan)?;
-                }
-                bound_out = d;
-                Ok(true)
-            })?;
+                    let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                    else {
+                        return Ok(false);
+                    };
+                    let Ok(d) =
+                        coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
+                    else {
+                        return Ok(false);
+                    };
+                    let live: Vec<FaceId> = watch
+                        .iter()
+                        .copied()
+                        .filter(|&f| b.face(f).is_ok())
+                        .collect();
+                    rebind_affected_edges(b, env, &face_incident_edges(b, &live)?)?;
+                    if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
+                        collapsed_bound_out = Some(cplan.bound);
+                        delete_face_preserving_edges_in_edit(k, b, env, face)?;
+                        apply_three_face_stitch(k, b, env, cplan)?;
+                    }
+                    bound_out = d;
+                    Ok(true)
+                },
+            )?;
             if ok {
                 return Ok(Some((bound_out, collapsed_bound_out)));
             }
@@ -2422,6 +2581,8 @@ fn fold_hairpins_round(
             if eus.len() < 3 {
                 continue;
             }
+            // A triangle only tries splits. The first one kept breaks this loop.
+            let mut triangle = (eus.len() == 3).then(TriangleBefore::default);
             for i in 0..eus.len() {
                 let Some(&eu_a) = eus.get(i) else {
                     continue;
@@ -2493,7 +2654,7 @@ fn fold_hairpins_round(
 
                 // 3. Asymmetric partial-coincidence split + fold (works on >= 3 edges because splitting increases edge count by 1 before folding 2).
                 if let Some((d, collapsed_bound)) =
-                    try_split_hairpin(k, b, env, f, loop_id, eu_a, eu_b)?
+                    try_split_hairpin(k, b, env, f, loop_id, [eu_a, eu_b], triangle.as_mut())?
                 {
                     healed.partial_folded_hairpins += 1;
                     healed.collapsed_sliver_vertices += 1;
@@ -2958,7 +3119,7 @@ fn repair_trim_pole_spans_on_valid_edges(
                 None
             };
             let mut replaced_trim = Some(cur_curve);
-            let done = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
+            let done = try_with_rollback(k, b, 0.0, 0.0, &[f], None, |k, b| {
                 let Some(new_trim) = replaced_trim.take() else {
                     return Ok(false);
                 };
@@ -3012,6 +3173,96 @@ mod tests {
     use crate::nurbs::math::{CPoint, NOW};
     use crate::surface::plane::Plane;
     use crate::surface::surface::Surface;
+
+    #[test]
+    fn triangle_before_reuses_only_a_restored_stable_neighbourhood() {
+        use super::{
+            face_incident_edges, local_check, try_with_rollback, TriangleBefore, TriangleInput,
+        };
+        use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
+
+        let mut k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let mut faces = b.face_list().to_vec();
+        for &f in &faces {
+            if !face_uv_curves_present(&b, f).unwrap() {
+                create_uv_trim_curves(&k, &mut b, f).unwrap();
+            }
+        }
+        let edges = face_incident_edges(&b, &faces).unwrap();
+        let e = edges[0];
+        let original = b.edge(e).unwrap().tolerance.to_bits();
+        let mut before = TriangleBefore::default();
+        // First materialise the lazy gaps, then approach from different corners.
+        local_check(&mut k, &mut b, &faces, &edges)
+            .unwrap()
+            .unwrap();
+        for _ in 0..4 {
+            let kept = try_with_rollback(
+                &mut k,
+                &mut b,
+                0.0,
+                0.0,
+                &faces,
+                Some(&mut before),
+                |_, b| {
+                    b.edge_mut(e)?.tolerance = 99.0;
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            assert!(!kept);
+            assert_eq!(b.edge(e).unwrap().tolerance.to_bits(), original);
+            faces.rotate_left(1);
+        }
+        assert!(before.hits > 0);
+        let saved = TriangleInput::slots(&b);
+        let prior = before.checked.as_ref().unwrap();
+        let fresh = local_check(&mut k, &mut b, &faces, &edges)
+            .unwrap()
+            .unwrap();
+        assert!(!fresh.regressed_from(prior) && !prior.regressed_from(&fresh));
+        assert_eq!(saved, TriangleInput::slots(&b));
+        let hits = before.hits;
+        k.memoize_curve_caches = false;
+        before.check(&mut k, &mut b, &faces, &edges).unwrap();
+        assert_eq!(before.hits, hits);
+        k.memoize_curve_caches = true;
+        before.check(&mut k, &mut b, &faces, &edges).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        assert!(matches!(
+            before.check(&mut k, &mut b, &faces, &edges),
+            Err(crate::SolidError::OutOfFuel { .. })
+        ));
+        assert_eq!(before.hits, hits);
+    }
+
+    #[test]
+    fn triangle_before_distinguishes_gap_bits_and_missing_inputs() {
+        use super::TriangleInput;
+        use crate::topology::{Brep, Edgeuse, Vertexuse};
+        let mut b = Brep::new();
+        let k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        assert!(TriangleInput::of(&k, &b, &[], &[]).is_none());
+        b.use_arena_naming().unwrap();
+        let eu = b.add_edgeuse_record(Edgeuse::default()).unwrap();
+        let vu = b.add_vertexuse_record(Vertexuse::default()).unwrap();
+        b.vertexuse_mut(vu).unwrap().uv_point.x = 0.0;
+        let baseline = TriangleInput::slots(&b);
+        b.vertexuse_mut(vu).unwrap().uv_point.x = -0.0;
+        assert_ne!(TriangleInput::slots(&b), baseline);
+        b.vertexuse_mut(vu).unwrap().uv_point.x = 0.0;
+        b.edgeuse_mut(eu).unwrap().max_edge_face_gap.gap_3d = 0.125;
+        assert_ne!(TriangleInput::slots(&b), baseline);
+    }
 
     fn cubic_through(pts: [[f64; 3]; 4]) -> Curve {
         let cpts: Vec<CPoint> = pts

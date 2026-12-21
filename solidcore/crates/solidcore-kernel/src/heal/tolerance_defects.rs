@@ -3877,8 +3877,9 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                 && reparamed.natural_interval() == orig_ivl;
                             if reparam_ok {
                                 let uv_diff_res: Result<f64> = (|| {
-                                    let orig_c = Curve::from(orig_trim.clone());
-                                    let rep_c = Curve::from(reparamed.clone());
+                                    // Preserve the knot tuning of the two comparison copies.
+                                    let orig_c = orig_trim.clone();
+                                    let rep_c = reparamed.clone();
                                     let mut cuts = vec![orig_t0, orig_t1];
                                     for &u in orig_trim
                                         .nurb_ref()?
@@ -3892,22 +3893,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                     }
                                     cuts.sort_by(f64::total_cmp);
                                     cuts.dedup();
-                                    let mut max_diff = 0.0_f64;
-                                    for pair in cuts.windows(2) {
-                                        let &[ta, tb] = pair else {
-                                            continue;
-                                        };
-                                        if ta < tb {
-                                            let d = bounds::curves(
-                                                &orig_c,
-                                                [ta, tb],
-                                                &rep_c,
-                                                [ta, tb],
-                                            )?;
-                                            max_diff = max_diff.max(d);
-                                        }
-                                    }
-                                    Ok(max_diff)
+                                    bounds::spline_span_gap(&orig_c, &rep_c, &cuts)
                                 })();
                                 if let Ok(uv_diff) = uv_diff_res {
                                     if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(

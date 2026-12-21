@@ -242,6 +242,69 @@ fn middle_derivatives(
     vm: f64,
     about: Option<[f64; 3]>,
 ) -> Vec<[Ivl; 4]> {
+    if cn.p == 3 && cn.q == 3 && about.is_none() {
+        return bicubic_middle(cn, ku, kv, um, vm);
+    }
+    middle_derivatives_general(cn, ku, kv, um, vm, about)
+}
+
+/// `basis * Ivl::from(value)` for one control coordinate, with the same outward
+/// rounding as the point-operand branch of `Ivl::mul`. Its scalar products are the
+/// IEEE products (including underflow). Either NaN still gives the whole line.
+/// The two possible signed zeros both widen to the same ends in `Ivl::checked`.
+#[inline]
+fn control_product(basis: Ivl, value: f64) -> Ivl {
+    let a = basis.lo * value;
+    let b = basis.hi * value;
+    if b < a {
+        Ivl::checked(b, a)
+    } else {
+        Ivl::checked(a, b)
+    }
+}
+
+/// An unshifted bicubic piece uses the same sixteen homogeneous control points
+/// for all sixteen derivative orders. Read the checked coordinates once. Each
+/// sum still runs in (i, j) order with the same rounded product and addition per
+/// term. Separating the two sums would change the width of the enclosure.
+fn bicubic_middle(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
+    let mut nu = [IZ; 16];
+    let mut nv = [IZ; 16];
+    ders_basis_into(&cn.u, ku, 3, Ivl::from(um), 3, &mut nu);
+    ders_basis_into(&cn.v, kv, 3, Ivl::from(vm), 3, &mut nv);
+    let mut controls = [[[0.0; 4]; 4]; 4];
+    for (i, row) in controls.iter_mut().enumerate() {
+        for (j, point) in row.iter_mut().enumerate() {
+            let li = 4 * ((ku + i - 3) * cn.nv + (kv + j - 3));
+            *point = core::array::from_fn(|e| pw_at(&cn.pw, li + e));
+        }
+    }
+    let mut hm = vec![[IZ; 4]; 16];
+    for (u, out) in nu.chunks_exact(4).zip(hm.chunks_exact_mut(4)) {
+        for (v, slot) in nv.chunks_exact(4).zip(out) {
+            let mut h = [IZ; 4];
+            for (&nui, row) in u.iter().zip(&controls) {
+                for (&nvj, point) in v.iter().zip(row) {
+                    let c = nui * nvj;
+                    for (sum, &value) in h.iter_mut().zip(point) {
+                        *sum = *sum + control_product(c, value);
+                    }
+                }
+            }
+            *slot = h;
+        }
+    }
+    hm
+}
+
+fn middle_derivatives_general(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    about: Option<[f64; 3]>,
+) -> Vec<[Ivl; 4]> {
     let (la, lb) = (cn.p, cn.q);
     let nu_cols = la + 1;
     let nv_cols = lb + 1;
@@ -834,6 +897,80 @@ mod memo_tests {
             u,
             v,
             pw,
+        }
+    }
+
+    #[test]
+    fn bicubic_control_products_match_the_interval_operator_bit_for_bit() {
+        let values = [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -3.25,
+            -1e-300,
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e-300,
+            1e-12,
+            1.0,
+            3.25,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let bits = |v: Ivl| [v.lo.to_bits(), v.hi.to_bits()];
+        for lo in values {
+            for hi in values {
+                let c = Ivl::new(lo, hi);
+                for x in values {
+                    assert_eq!(
+                        bits(control_product(c, x)),
+                        bits(c * Ivl::from(x)),
+                        "{c:?} times {x:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bicubic_middle_matches_every_general_derivative_bit_for_bit() {
+        let original = net();
+        let mut plain = original.clone();
+        for p in plain.pw.chunks_exact_mut(4) {
+            p[0] -= 100_000.0;
+            p[1] *= -1.0;
+            p[3] = 1.0;
+        }
+        // A short row must still read NaN through pw_at.
+        let mut short = original.clone();
+        short.pw.truncate(short.pw.len() - 3);
+        let bits = |table: Vec<[Ivl; 4]>| {
+            table
+                .into_iter()
+                .map(|h| h.map(|v| [v.lo.to_bits(), v.hi.to_bits()]))
+                .collect::<Vec<_>>()
+        };
+        for n in [original, plain, short] {
+            for (ku, u) in [
+                (3, -1e-10),
+                (3, 0.0),
+                (3, 0.37),
+                (3, 0.7),
+                (4, 0.7),
+                (4, 1.1),
+                (4, 2.0),
+                (4, 2.000_001),
+            ] {
+                for v in [-1e-8, 0.0, 0.125, 0.61, 1.0, 1.000_001] {
+                    assert_eq!(
+                        bits(middle_derivatives(&n, ku, 3, u, v, None)),
+                        bits(middle_derivatives_general(&n, ku, 3, u, v, None)),
+                        "span {ku}, middle ({u}, {v})",
+                    );
+                }
+            }
         }
     }
 

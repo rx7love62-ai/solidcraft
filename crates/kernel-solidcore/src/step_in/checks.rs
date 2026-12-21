@@ -56,6 +56,9 @@ pub(super) struct Heals {
     /// Heal nothing: the preference is off ([`crate::heals_tolerance_defects`]), and the parts
     /// stay as read, with what their checks found.
     pub as_read: bool,
+    /// Synchronous desktop reads may have started a source heal on a spare conversion lane.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub early: Option<Arc<parallel::EarlyHeals>>,
     /// Each body of the import, by its index: its item and placement.
     pub instances: Vec<(u64, M4)>,
     /// The file's colours, for the healed parts' faces.
@@ -193,7 +196,13 @@ fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals:
         Outcome::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
         Outcome::Passes | Outcome::CouldNotRun(_) => return ItemHeal::default(),
     };
-    let (healed, note, kept, face_source) = match parallel::heal(part, item, Some(&own)) {
+    // Reuse only the source operation. The reader has now seen every placement and the
+    // ordinary placement checks below can still veto the replacement for the whole item.
+    #[cfg(not(target_arch = "wasm32"))]
+    let early = heals.early.as_ref().and_then(|earlier| earlier.take(item, jobs, outcomes, of, &own));
+    #[cfg(target_arch = "wasm32")]
+    let early = None;
+    let (healed, note, kept, face_source) = match early.unwrap_or_else(|| parallel::heal(part, item, Some(&own))) {
         parallel::Healed::Kept(healed, note, kept, face_source) => (healed, note, kept, face_source),
         parallel::Healed::NotKept => return ItemHeal::default(),
         parallel::Healed::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
@@ -386,7 +395,11 @@ fn run(
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
                 crate::validation::within(scope, || {
-                    let outcomes = crate::par::map_on_threads(jobs, workers.max(1), |job| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let lanes = workers.saturating_sub(heals.early.as_ref().map_or(0, |early| early.running()));
+                    #[cfg(target_arch = "wasm32")]
+                    let lanes = workers;
+                    let outcomes = crate::par::map_on_threads(jobs, lanes.max(1), |job| {
                         let outcome = check(job);
                         shared.item_finished();
                         outcome
@@ -400,6 +413,10 @@ fn run(
         })
     }));
     let mut settled = settled.unwrap_or_else(|_| Settled { issues: Arc::default(), stopped: true, heals: None });
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(early) = &heals.early {
+        early.discard_remaining();
+    }
     // A Cancel can arrive after the last check returned but before this settlement: the run is
     // stopped, and nothing it found is kept.
     if shared.stop.is_stopped() {

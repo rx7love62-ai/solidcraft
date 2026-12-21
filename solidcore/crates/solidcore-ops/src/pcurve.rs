@@ -13,7 +13,7 @@ use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
 
-pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
+pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, FacePcurves, SURFACE_GAP_MARGIN};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -346,14 +346,37 @@ pub fn pcurves_within(
 ) -> Result<Vec<Vec<Curve2>>> {
     let face = Converted::new(surface, loops)?;
     let out = k::pcurves_within(&face.surface, &face.loops(), tolerance, domain)?;
-    Ok(out
-        .into_iter()
+    Ok(record_closed(out))
+}
+
+fn record_closed(out: Vec<Vec<solidcore::eval::Curve2>>) -> Vec<Vec<Curve2>> {
+    out.into_iter()
         .map(|l| {
             l.into_iter()
                 .map(solidcore_convert::record_curve2)
                 .collect()
         })
-        .collect())
+        .collect()
+}
+
+/// Close a complete face in the kernel's first pass. If a use has no closed form,
+/// return all loops as [`exact_pcurves`] would, before moving any use by a period.
+///
+/// # Errors
+/// As [`exact_pcurves`], plus any error closing a complete face.
+pub fn pcurves_if_complete(
+    surface: &Surface,
+    loops: &[Vec<EdgeUse<'_>>],
+    tolerance: f64,
+    domain: Option<[[f64; 2]; 2]>,
+) -> Result<FacePcurves<Curve2>> {
+    let face = Converted::new(surface, loops)?;
+    Ok(
+        match k::pcurves_if_complete(&face.surface, &face.loops(), tolerance, domain)? {
+            FacePcurves::Closed(out) => FacePcurves::Closed(record_closed(out)),
+            FacePcurves::Open(out) => FacePcurves::Open(record_open(out)),
+        },
+    )
 }
 
 /// For each loop of a face on `surface`, each use's pcurve where it has a closed form (or is
@@ -369,14 +392,17 @@ pub fn exact_pcurves(
 ) -> Result<Vec<Vec<Option<Curve2>>>> {
     let face = Converted::new(surface, loops)?;
     let out = k::exact_pcurves(&face.surface, &face.loops(), tolerance, domain)?;
-    Ok(out
-        .into_iter()
+    Ok(record_open(out))
+}
+
+fn record_open(out: Vec<Vec<Option<solidcore::eval::Curve2>>>) -> Vec<Vec<Option<Curve2>>> {
+    out.into_iter()
         .map(|l| {
             l.into_iter()
                 .map(|c| c.map(solidcore_convert::record_curve2))
                 .collect()
         })
-        .collect())
+        .collect()
 }
 
 /// The proved gaps (mm) of a face's edge uses where the face is the whole polynomial spline patch
@@ -463,7 +489,12 @@ pub fn loop_is_clockwise(pcurves: &[(&Curve2, bool)]) -> crate::Result<Option<bo
 /// ([`solidcore::eval::pcurve::eval`]).
 #[must_use]
 pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
-    k::eval(&solidcore_convert::curve2(c), t)
+    match c {
+        Curve2::Spline { knots, points } => k::eval_spline(knots, points, t),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            k::eval_rational_spline(knots, homogeneous, t)
+        }
+    }
 }
 
 /// A record edge curve prepared for repeated point queries. Supports lines and

@@ -163,6 +163,27 @@ impl<I, T> Default for Arena<I, T> {
 }
 
 impl<I: ArenaId, T> Arena<I, T> {
+    /// Copy each live record once, preserving the slots of removed records too. References
+    /// from other arenas use those slot numbers, even after a deletion.
+    fn try_copy_with(&self, mut copy: impl FnMut(&T) -> Result<T>) -> Result<Self> {
+        let mut items = Vec::new();
+        // The source already stores this many slots of the same type.
+        items
+            .try_reserve_exact(self.items.len())
+            .map_err(|_| SolidError::InvalidInput {
+                operation: "topology::Arena::try_copy_with",
+                reason: "arena cannot grow",
+            })?;
+        for slot in &self.items {
+            items.push(slot.as_ref().map(&mut copy).transpose()?);
+        }
+        Ok(Self {
+            items,
+            live: self.live,
+            _id: PhantomData,
+        })
+    }
+
     /// Appends an item and returns its id.
     ///
     /// Fails with [`SolidError::InvalidInput`] if the arena already holds `u32::MAX`
@@ -911,19 +932,34 @@ impl Brep {
     /// clone: their curves) are shared copy-on-write instead of copied, so their curves
     /// keep their owners until a write copies the arena.
     fn copy(&self, share: bool) -> Self {
+        self.copy_with_geometry_arenas(
+            (*self.faces).clone(),
+            self.edges.copy(share),
+            self.edgeuses.copy(share),
+        )
+    }
+
+    /// All copies use the same topology and metadata. Only the three arenas containing
+    /// geometry differ between a normal copy and one standing for this B-rep.
+    fn copy_with_geometry_arenas(
+        &self,
+        faces: Arena<FaceId, Face>,
+        edges: Shared<Arena<EdgeId, Edge>>,
+        edgeuses: Shared<Arena<EdgeuseId, Edgeuse>>,
+    ) -> Self {
         // a copy is another value: its fields take an origin of their own
         let origin = Origin::new();
         Self {
             shells: Stamped::new((*self.shells).clone(), &origin),
-            faces: Stamped::new((*self.faces).clone(), &origin),
+            faces: Stamped::new(faces, &origin),
             loops: Stamped::new((*self.loops).clone(), &origin),
-            edges: Stamped::new(self.edges.copy(share), &origin),
+            edges: Stamped::new(edges, &origin),
             vertices: Stamped::new((*self.vertices).clone(), &origin),
             regions: Stamped::new((*self.regions).clone(), &origin),
             infinite_region: Stamped::new(*self.infinite_region, &origin),
             faceuses: Stamped::new((*self.faceuses).clone(), &origin),
             loopuses: Stamped::new((*self.loopuses).clone(), &origin),
-            edgeuses: Stamped::new(self.edgeuses.copy(share), &origin),
+            edgeuses: Stamped::new(edgeuses, &origin),
             vertexuses: Stamped::new((*self.vertexuses).clone(), &origin),
             validate_only: Stamped::new(*self.validate_only, &origin),
             tolerance: Stamped::new(*self.tolerance, &origin),
@@ -1368,28 +1404,63 @@ impl Brep {
     /// [`Brep::clone_standing_for_self`], keeping the face surfaces' definitions when
     /// `keep_definitions` says so.
     fn standing_copy(&self, keep_definitions: bool) -> Result<Self> {
-        let mut copy = self.copy(false);
-        for (id, edge) in self.edges.iter() {
-            if let Some(curve) = edge.curve.as_ref() {
-                copy.edge_mut(id)?.curve = Some(curve.clone_for_evaluation()?);
+        // A normal arena clone would copy each curve and surface with its owner cleared,
+        // only to discard it for the evaluation copy. Build the private arenas directly,
+        // in the same order as the fallible geometry copies.
+        let edges = self.edges.try_copy_with(|edge| {
+            Ok(Edge {
+                vertices: edge.vertices,
+                edgeuses: edge.edgeuses.clone(),
+                interval: edge.interval,
+                tolerance: edge.tolerance,
+                curve: edge
+                    .curve
+                    .as_ref()
+                    .map(Curve::clone_for_evaluation)
+                    .transpose()?,
+            })
+        })?;
+        let copy_surface = |surface: &Surface| {
+            if keep_definitions {
+                surface.clone_for_evaluation_keeping_definition()
+            } else {
+                surface.clone_for_evaluation()
             }
-        }
-        for (id, face) in self.faces.iter() {
-            if let Some(surface) = face.surface.as_ref() {
-                let made = if keep_definitions {
-                    surface.clone_for_evaluation_keeping_definition()?
-                } else {
-                    surface.clone_for_evaluation()?
-                };
-                copy.face_mut(id)?.surface = Some(made);
-            }
-        }
-        for (id, edgeuse) in self.edgeuses.iter() {
-            if let Some(curve) = edgeuse.uv_trim_curve.as_ref() {
-                copy.edgeuse_mut(id)?.uv_trim_curve = Some(curve.clone_for_evaluation()?);
-            }
-        }
-        Ok(copy)
+        };
+        let faces = self.faces.try_copy_with(|face| {
+            Ok(Face {
+                shell: face.shell,
+                loops: face.loops.clone(),
+                surface: face.surface.as_ref().map(copy_surface).transpose()?,
+                faceuse: face.faceuse,
+                uv_domain: face.uv_domain,
+                rectangular_trim: face.rectangular_trim,
+                tolerance: face.tolerance,
+            })
+        })?;
+        let edgeuses = self.edgeuses.try_copy_with(|eu| {
+            Ok(Edgeuse {
+                edge: eu.edge,
+                owner: eu.owner,
+                ccw: eu.ccw,
+                cw: eu.cw,
+                vertexuse: eu.vertexuse,
+                orientation: eu.orientation,
+                uv_trim_curve: eu
+                    .uv_trim_curve
+                    .as_ref()
+                    .map(Curve::clone_for_evaluation)
+                    .transpose()?,
+                max_edge_face_gap: eu.max_edge_face_gap,
+                edge_ccw_edge_gap: eu.edge_ccw_edge_gap,
+                drop_curve_fail: eu.drop_curve_fail.clone(),
+            })
+        })?;
+        Ok(self.copy_with_geometry_arenas(
+            faces,
+            Shared(Arc::new(edges)),
+            Shared(Arc::new(edgeuses)),
+        ))
     }
 
     /// A [`Brep::clone_standing_for_self`] to be edited as a trial of an operation on this
@@ -2700,6 +2771,147 @@ mod tests {
             copy.face(f).unwrap().surface.as_ref().unwrap().owner(),
             Some(face_owner)
         );
+    }
+
+    #[test]
+    fn an_arena_copy_visits_live_slots_once_and_keeps_their_ids() {
+        // No Clone implementation: the callback is the only way to copy a record.
+        struct Record(u8);
+        let mut source = Arena::<EdgeId, Record>::default();
+        let first = source.insert(Record(1)).unwrap();
+        let removed = source.insert(Record(2)).unwrap();
+        let last = source.insert(Record(3)).unwrap();
+        source.remove(removed).unwrap();
+        let mut seen = Vec::new();
+        let mut copy = source
+            .try_copy_with(|r| {
+                seen.push(r.0);
+                Ok(Record(r.0))
+            })
+            .unwrap();
+        assert_eq!(seen, [1, 3]);
+        assert_eq!(copy.len(), 2);
+        assert_eq!(copy.ids().collect::<Vec<_>>(), [first, last]);
+        assert!(copy.get(removed).is_none());
+        assert_eq!(copy.insert(Record(4)).unwrap().index(), 3);
+        assert_eq!(source.slot_count(), 3);
+    }
+
+    #[test]
+    fn standing_copies_keep_full_check_reports_and_isolate_writes() {
+        use crate::geom::attribute::{Attribute, Behavior};
+        use brep::validation::{check_brep_full, CheckLevel, ValidityScope};
+
+        let mut k = crate::kernel::Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        let f = b.face_list()[0];
+        let e = b.edge_list()[0];
+        let eu = b
+            .edgeuses()
+            .iter()
+            .find(|(_, u)| u.uv_trim_curve.is_some())
+            .unwrap()
+            .0;
+        let face = EntityRef::Face(f);
+        b.add_attribute(face, Attribute::long(10_041, 1, Behavior::Copy))
+            .unwrap();
+        let full = |body: &mut Brep| {
+            let mut k = crate::kernel::Kernel::default();
+            check_brep_full(&mut k, body, CheckLevel::Level2, ValidityScope::Body).unwrap()
+        };
+        for bad_owner in [false, true] {
+            if bad_owner {
+                // Test 61 must still identify the edge when its owner is missing.
+                let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
+                let _ = curve.set_owner(None, None);
+            }
+            let stamps = b.write_stamps();
+            let expected = full(&mut b.snapshot().unwrap().0);
+            assert_eq!(expected.is_valid(), !bad_owner, "{expected:?}");
+            if bad_owner {
+                assert!(expected
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains("Test #61")));
+            }
+            for keep in [false, true] {
+                let mut copy = b.standing_copy(keep).unwrap();
+                assert_ne!(copy.write_stamps(), stamps);
+                assert_eq!(copy.entity_attributes(face), b.entity_attributes(face));
+                assert_eq!(copy.geometry_owner_keys(), b.geometry_owner_keys());
+                for (id, original) in b.edges().iter() {
+                    let edge = copy.edge(id).unwrap();
+                    assert_eq!(edge.tolerance.to_bits(), original.tolerance.to_bits());
+                    assert_eq!(edge.interval, original.interval);
+                    assert_eq!(edge.edgeuses, original.edgeuses);
+                }
+                for (id, original) in b.faces().iter() {
+                    let face = copy.face(id).unwrap();
+                    assert_eq!(face.tolerance.to_bits(), original.tolerance.to_bits());
+                    assert_eq!(face.uv_domain, original.uv_domain);
+                    assert_eq!(face.loops, original.loops);
+                }
+                let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                assert!(copy
+                    .face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .shares_cache_slot_with(surface));
+                let trim = |body: &Brep| {
+                    body.edgeuse(eu)
+                        .unwrap()
+                        .uv_trim_curve
+                        .as_ref()
+                        .unwrap()
+                        .owner()
+                };
+                assert_eq!(trim(&copy), trim(&b));
+                let checked = full(&mut copy);
+                assert_eq!(format!("{checked:?}"), format!("{expected:?}"));
+
+                copy.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                copy.edge_mut(e).unwrap().curve = None;
+                copy.face_mut(f).unwrap().surface = None;
+                assert!(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
+                assert!(b.edge(e).unwrap().curve.is_some());
+                assert!(b.face(f).unwrap().surface.is_some());
+                assert_eq!(b.write_stamps(), stamps);
+            }
+        }
+    }
+
+    #[test]
+    fn standing_copy_keeps_the_surface_definition_only_when_requested() {
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::corner::{CornerDefinition, EndDefinition};
+        let mut b = Brep::new();
+        let shell = b.add_shell().unwrap();
+        let f = b.add_face(shell).unwrap();
+        let plane = || Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let mut surface = plane();
+        surface.set_corner_definition(CornerDefinition::End(EndDefinition {
+            support: Box::new(plane()),
+            boundary: Vec::new(),
+        }));
+        b.face_mut(f).unwrap().surface = Some(surface);
+        let defined = |body: &Brep| {
+            body.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .procedural_definition()
+                .is_some()
+        };
+        assert!(!defined(&b.clone_standing_for_self().unwrap()));
+        assert!(defined(
+            &b.clone_standing_for_self_keeping_definitions().unwrap()
+        ));
+        assert!(defined(&b));
     }
 
     #[test]

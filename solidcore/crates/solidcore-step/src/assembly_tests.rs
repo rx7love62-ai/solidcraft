@@ -2518,3 +2518,96 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
     assert!(refused.contains("held from its own start"), "{refused}");
 }
+
+/// Three uses of a spline patch with different constant offsets. The uses share
+/// vertices, cross a loop boundary, and the middle one has a separate NURBS form.
+fn gap_fixture(offsets: [f64; 3]) -> (Assembly<'static>, BSurface, Vec<Vec<(u32, bool)>>, Vec<Vec<Curve2>>) {
+    let mut asm = Assembly::new(1e-5, None);
+    let a = asm.add_vertex([0.0; 3]).unwrap();
+    let b = asm.add_vertex([1.0, 1.0, 0.0]).unwrap();
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    let surface = BSurface::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots.clone(),
+        points: vec![vec![[0.0; 3], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+    };
+    let pc = Curve2::Spline { knots, points: vec![[0.0; 2], [1.0; 2]] };
+    let interval = [0.0, 1.0];
+    for (i, z) in offsets.into_iter().enumerate() {
+        let ts: Vec<_> = (0..8).map(|j| f64::from(j) / 7.0).collect();
+        let knots = std::iter::once(0.0).chain(ts.iter().copied()).chain(std::iter::once(1.0)).collect();
+        let spline = BCurve::Spline { knots, points: ts.iter().map(|&t| [t, t, z]).collect() };
+        let (curve, form) = if i == 1 { (BCurve::Line { start: [0.0; 3], end: [1.0, 1.0, 0.0] }, Some((spline, interval))) } else { (spline, None) };
+        asm.edges.push(EdgeB { curve, interval, vertices: [a, b], tolerance: asm.tol, pcurve_tolerance: 0.25 * asm.tol, form, origin: None });
+    }
+    (asm, surface, vec![vec![(0, true), (1, false)], vec![(2, true)]], vec![vec![pc.clone(), pc.clone()], vec![pc]])
+}
+
+#[test]
+fn independent_gap_proofs_match_serial_bits_and_order() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    let (asm, surface, loops, pcs) = gap_fixture([2e-5, 0.0, 7e-5]);
+    let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * asm.tol);
+    let face = GapFace::new(&surface, natural_box(&surface).unwrap()).unwrap().unwrap();
+    let queries = || asm.edge_gap_queries(&surface, &loops, &pcs, most).unwrap();
+    if !cfg!(target_arch = "wasm32") {
+        let want: Vec<_> = queries()
+            .into_iter()
+            .map(|q| face.same_parameter_gap(q.curve, q.interval, q.pcurve, q.floor, q.limits).unwrap().map(f64::to_bits))
+            .collect();
+        let token = CancelToken::new();
+        let got = cancel::within_plain_token(&token, || face.try_same_parameter_gaps(queries()));
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert_eq!(got.unwrap().into_iter().map(|b| b.map(f64::to_bits)).collect::<Vec<_>>(), want);
+        }
+        let counted = CancelToken::after_polls(10);
+        assert!(cancel::within_plain_token(&counted, || face.try_same_parameter_gaps(queries())).is_none());
+        assert_eq!(counted.polls(), Some(0));
+        assert!(cancel::within(&token.either(&counted), || face.try_same_parameter_gaps(queries())).is_none());
+        assert_eq!(counted.polls(), Some(0));
+        assert!(solidcore_ops::fuel::within(solidcore_ops::fuel::Fuel::Limit(10), || face.try_same_parameter_gaps(queries())).is_none());
+        let mut invalid = queries();
+        invalid[1].interval = [1.0, 0.0];
+        assert!(face.try_same_parameter_gaps(invalid).is_none());
+    }
+}
+
+#[test]
+fn raised_gaps_keep_serial_tolerances_notes_and_first_error() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    for (offsets, fail) in [([2e-5, 0.0, 7e-5], false), ([2e-5, 2.0, 3.0], true)] {
+        for producers in [false, true] {
+            let run = |parallel: bool| {
+                let (mut asm, surface, loops, pcs) = gap_fixture(offsets);
+                let token = CancelToken::new();
+                let raise = || asm.raise_edges(&surface, &loops, &pcs, producers);
+                let result = if parallel { cancel::within_plain_token(&token, raise) } else { cancel::within(&token, raise) };
+                assert_eq!(result.is_err(), fail);
+                assert!(asm.edges[0].tolerance > asm.tol);
+                if fail {
+                    assert_eq!(asm.edges[2].tolerance.to_bits(), asm.tol.to_bits());
+                    assert_eq!(asm.edges[2].pcurve_tolerance.to_bits(), (0.25 * asm.tol).to_bits());
+                }
+                let edges: Vec<_> = asm.edges.iter().map(|e| (e.tolerance.to_bits(), e.pcurve_tolerance.to_bits())).collect();
+                let vertices: Vec<_> = asm.vertices.iter().map(|v| v.tolerance.to_bits()).collect();
+                (result, edges, vertices, asm.raised_edges)
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+}
+
+#[test]
+fn dependent_or_incomplete_gap_inputs_stay_serial() {
+    let (mut asm, surface, mut loops, pcs) = gap_fixture([2e-5, 0.0, 7e-5]);
+    let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * asm.tol);
+    loops[1][0] = (0, false);
+    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
+    loops[1][0] = (u32::MAX, false);
+    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
+    loops[1][0] = (2, true);
+    assert!(asm.edge_gap_queries(&surface, &loops, &pcs[..1], most).is_none());
+    asm.edges[1].form = None;
+    asm.edges[2].curve = asm.edges[1].curve.clone();
+    assert!(asm.edge_gap_queries(&surface, &loops, &pcs, most).is_none());
+}
