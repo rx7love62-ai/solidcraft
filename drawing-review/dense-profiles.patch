@@ -1,0 +1,146 @@
+diff --git a/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip.rs b/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip.rs
+index 90312e3..858e12d 100644
+--- a/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip.rs
++++ b/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip.rs
+@@ -322,20 +322,64 @@ fn edge(points: &[Vec2], i: usize) -> Result<(Vec2, Vec2)> {
+     Ok((a, b))
+ }
+ 
++// The input order determines which endpoints are shared, including the closing pair.
++fn check_pair(points: &[Vec2], i: usize, j: usize) -> Result<()> {
++    let (a, b) = edge(points, i)?;
++    let (c, d) = edge(points, j)?;
++    if j == i + 1 || (i == 0 && j + 1 == points.len()) {
++        let (p, q, r) = if j == i + 1 { (a, b, d) } else { (c, d, b) };
++        if orient(p, q, r)? == 0 && !in_box(q, p, r) {
++            return Err(Invalid("overlapping adjacent boundary edges"));
++        }
++    } else if intersect(a, b, c, d)? {
++        return Err(Invalid("boundary is not a simple loop"));
++    }
++    Ok(())
++}
++
++// For a dense profile, visit only pairs with overlapping closed projections.
++// Strict separation on either axis is the same certificate used by intersect.
++// Never round coordinates, drop touching edges or change the orientation test.
++fn sweep_simple(points: &[Vec2], budget: &mut Budget) -> Result<()> {
++    let n = points.len();
++    budget.work(n.saturating_mul(4 + n.checked_ilog2().unwrap_or_default() as usize))?;
++    let mut spans = Vec::new();
++    spans
++        .try_reserve_exact(n)
++        .map_err(|_| Invalid("clipping allocation failed"))?;
++    let (mut dx, mut dy) = (0.0, 0.0);
++    for i in 0..n {
++        let (a, b) = edge(points, i)?;
++        dx += (b.x - a.x).abs();
++        dy += (b.y - a.y).abs();
++    }
++    for i in 0..n {
++        let (a, b) = edge(points, i)?;
++        let (x, y) = if dx <= dy { (a.x, b.x) } else { (a.y, b.y) };
++        spans.push((x.min(y), x.max(y), i));
++    }
++    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
++    for (at, &(_, high, first)) in spans.iter().enumerate() {
++        for &(low, _, second) in spans.get(at + 1..).unwrap_or_default() {
++            if low > high {
++                break;
++            }
++            budget.work(1)?;
++            let (i, j) = (first.min(second), first.max(second));
++            check_pair(points, i, j)?;
++        }
++    }
++    Ok(())
++}
++
+ fn simple(points: &[Vec2], budget: &mut Budget) -> Result<()> {
++    if points.len() >= 128 {
++        return sweep_simple(points, budget);
++    }
+     for i in 0..points.len() {
+-        let (a, b) = edge(points, i)?;
+         for j in i + 1..points.len() {
+             budget.work(1)?;
+-            let (c, d) = edge(points, j)?;
+-            if j == i + 1 || (i == 0 && j + 1 == points.len()) {
+-                let (p, q, r) = if j == i + 1 { (a, b, d) } else { (c, d, b) };
+-                if orient(p, q, r)? == 0 && !in_box(q, p, r) {
+-                    return Err(Invalid("overlapping adjacent boundary edges"));
+-                }
+-            } else if intersect(a, b, c, d)? {
+-                return Err(Invalid("boundary is not a simple loop"));
+-            }
++            check_pair(points, i, j)?;
+         }
+     }
+     Ok(())
+diff --git a/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip_tests.rs b/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip_tests.rs
+index 91ea356..f2690d5 100644
+--- a/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip_tests.rs
++++ b/solidcore/crates/solidcore-kernel/src/prism/profile/line_family/clip_tests.rs
+@@ -665,6 +665,62 @@ fn hostile_coordinates_and_frames_fail_before_any_clipped_result() {
+     }
+ }
+ 
++#[test]
++fn a_dense_thin_loop_clips_but_crossing_or_overlapping_edges_still_refuse() {
++    let mut points: Vec<_> = (0..2612)
++        .map(|i| {
++            let u = Vec2::from_angle(TAU * f64::from(i) / 2612.0);
++            (14.2 + u.x * 0.7, 6.75 + u.y * 0.25)
++        })
++        .collect();
++    let region = |points: &[(f64, f64)]| Region2 {
++        outer: polygon(points),
++        holes: vec![],
++    };
++    let pattern = [LineFamily {
++        angle: FRAC_PI_4,
++        origin: p(14.2, 6.75),
++        delta_x: 0.0,
++        delta_y: 4.0,
++        dashes: vec![],
++    }];
++    let good = region(&points);
++    let marks = clip(&pattern, &good).unwrap();
++    assert!(matches!(marks.as_slice(), [Mark::Line { .. }]));
++    let small = Limits {
++        work: 20_000,
++        ..Limits::default()
++    };
++    assert_eq!(
++        clip_with_limits(&pattern, &good, small).unwrap_err(),
++        Invalid("geometry work budget exhausted")
++    );
++    let mut crossed = points.clone();
++    crossed.swap(300, 1150);
++    assert_eq!(
++        clip(&pattern, &region(&crossed)).unwrap_err(),
++        Invalid("boundary is not a simple loop")
++    );
++    points[1] = points[2611];
++    assert!(clip(&pattern, &region(&points)).is_err());
++}
++
++#[test]
++fn dense_loops_keep_contacts_at_equal_coordinates_on_both_axes() {
++    for swap in [false, true] {
++        let transform = |(x, y)| if swap { (y, x) } else { (x, y) };
++        let mut points: Vec<_> = (0..=128).map(|i| transform((f64::from(i), 0.0))).collect();
++        points.extend([(128.0, 1.0), (64.0, 1.0), (0.0, 1.0)].map(transform));
++        let region = |points: &[(f64, f64)]| Region2 {
++            outer: polygon(points),
++            holes: vec![],
++        };
++        PreparedRegion::new(&region(&points), &mut Budget::default()).unwrap();
++        points[130] = transform((64.0, 0.0));
++        assert!(PreparedRegion::new(&region(&points), &mut Budget::default()).is_err());
++    }
++}
++
+ #[test]
+ fn exhausted_input_work_and_event_budgets_refuse_instead_of_returning_a_prefix() {
+     let region = plate();
