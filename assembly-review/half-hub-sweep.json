@@ -1,0 +1,154 @@
+{
+  "commands": [
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Base",
+        "grounded": false
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 120,
+        "width": 120,
+        "height": 20,
+        "corner": [
+          -60,
+          -60,
+          0
+        ]
+      }
+    },
+    {
+      "command": "solid.hole",
+      "params": {
+        "position": [
+          0,
+          0,
+          20
+        ],
+        "diameter": 40
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 10,
+        "width": 20,
+        "height": 10,
+        "corner": [
+          -5,
+          -30,
+          20
+        ],
+        "operation": "join"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Hub",
+        "grounded": false
+      }
+    },
+    {
+      "command": "solid.cylinder",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "radius": 20,
+        "height": 30
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 50,
+        "width": 25,
+        "height": 32,
+        "corner": [
+          -25,
+          -25,
+          -1
+        ],
+        "operation": "cut"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "occurrence.ground",
+      "params": {
+        "occurrence": 2,
+        "grounded": true
+      }
+    },
+    {
+      "command": "joint.create",
+      "params": {
+        "type": "revolute",
+        "a": {
+          "occurrence": "Base",
+          "point": [
+            0,
+            0,
+            0
+          ],
+          "z": [
+            0,
+            0,
+            1
+          ]
+        },
+        "b": {
+          "occurrence": "Hub",
+          "point": [
+            0,
+            0,
+            0
+          ],
+          "z": [
+            0,
+            0,
+            1
+          ]
+        },
+        "flip": true,
+        "name": "Turn"
+      }
+    },
+    {
+      "command": "joint.sweep",
+      "params": {
+        "joint": "Turn",
+        "from": 0,
+        "to": 360
+      }
+    }
+  ]
+}

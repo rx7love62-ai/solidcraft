@@ -1,0 +1,311 @@
+diff --git a/solidcore/crates/solidcore-kernel/src/offset/construction/bernstein.rs b/solidcore/crates/solidcore-kernel/src/offset/construction/bernstein.rs
+index e1ca32e72636b7102ac00090c8153fe8dc541117..7bb1e463e98706660e0b76b8d727bcf8c3f923a9 100644
+--- a/solidcore/crates/solidcore-kernel/src/offset/construction/bernstein.rs
++++ b/solidcore/crates/solidcore-kernel/src/offset/construction/bernstein.rs
+@@ -396,36 +396,45 @@ impl Bernstein2 {
+         })
+     }
+ 
+-    /// The two halves of the polynomial split at `t` of the second parameter, each
+-    /// reparametrised to `[0, 1]` (de Casteljau).
++    /// Split each net of rows with de Casteljau. The first entry of every
++    /// level goes into the left result. The last entry is already in its
++    /// final position in the right result, so only the prefix is updated.
++    /// One row is a single coefficient along v, or a whole v row along u.
++    /// No transpose or intermediate triangular arrays are needed.
++    fn split_net(&self, t: f64, net: usize, width: usize, degree: usize) -> (Self, Self) {
++        let mut left = self.clone();
++        let mut right = self.clone();
++        for (out, work) in left.c.chunks_mut(net).zip(right.c.chunks_mut(net)) {
++            for (dst, remaining) in out.chunks_mut(width).zip((0..=degree).rev()) {
++                let mut rows = work.chunks_mut(width);
++                let Some(mut prev) = rows.next() else {
++                    break;
++                };
++                for (x, &y) in dst.iter_mut().zip(prev.iter()) {
++                    *x = y;
++                }
++                for next in rows.take(remaining) {
++                    for (a, &b) in prev.iter_mut().zip(next.iter()) {
++                        *a = (1.0 - t) * *a + t * b;
++                    }
++                    prev = next;
++                }
++            }
++        }
++        (left, right)
++    }
++
++    /// The two halves of the polynomial split at t of the second parameter, each
++    /// reparametrised to the unit square (de Casteljau).
+     #[must_use]
+     pub fn split_v(&self, t: f64) -> (Self, Self) {
+-        let mut left = Vec::with_capacity(self.c.len());
+-        let mut right = Vec::with_capacity(self.c.len());
+-        for row in self.rows() {
+-            let (l, r) = split_1d(row, t);
+-            left.extend(l);
+-            right.extend(r);
+-        }
+-        (
+-            Self {
+-                du: self.du,
+-                dv: self.dv,
+-                c: left,
+-            },
+-            Self {
+-                du: self.du,
+-                dv: self.dv,
+-                c: right,
+-            },
+-        )
++        self.split_net(t, self.dv + 1, 1, self.dv)
+     }
+ 
+-    /// The two halves split at `t` of the first parameter.
++    /// The two halves split at t of the first parameter.
+     #[must_use]
+     pub fn split_u(&self, t: f64) -> (Self, Self) {
+-        let (l, r) = self.transpose().split_v(t);
+-        (l.transpose(), r.transpose())
++        self.split_net(t, self.c.len(), self.dv + 1, self.du)
+     }
+ 
+     /// The polynomial on `[u0, u1] x [v0, v1]` (inside the square), reparametrised to
+@@ -517,29 +526,6 @@ impl Bernstein2 {
+     }
+ }
+ 
+-/// de Casteljau's halves of the Bernstein coefficients `c` at `t`.
+-fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
+-    let mut left = Vec::with_capacity(c.len());
+-    let mut right = Vec::with_capacity(c.len());
+-    let mut cur = c.to_vec();
+-    while let (Some(&first), Some(&last)) = (cur.first(), cur.last()) {
+-        left.push(first);
+-        right.push(last);
+-        if cur.len() == 1 {
+-            break;
+-        }
+-        cur = cur
+-            .windows(2)
+-            .map(|w| match *w {
+-                [a, b] => (1.0 - t) * a + t * b,
+-                _ => 0.0,
+-            })
+-            .collect();
+-    }
+-    right.reverse();
+-    (left, right)
+-}
+-
+ /// [`eval_1d`] in the buffer `buf` (at least as long as `c`, else in a new one).
+ fn eval_1d_in(c: &[f64], t: f64, buf: &mut [f64]) -> f64 {
+     match buf.get_mut(..c.len()) {
+@@ -1070,6 +1056,61 @@ pub fn basis_table<const N: usize>(n: usize, ts: &[f64; N]) -> Option<Vec<[f64;
+ 
+ #[cfg(test)]
+ mod tests {
++    /// Independent triangular construction, taking both outer edges in parameter order.
++    #[test]
++    fn both_split_axes_preserve_each_edge_coefficient() {
++        for (du, dv) in [
++            (0, 0),
++            (0, 3),
++            (3, 0),
++            (1, 1),
++            (1, 2),
++            (2, 1),
++            (3, 4),
++            (8, 3),
++            (128, 1),
++            (1, 128),
++        ] {
++            let values = [
++                -0.0,
++                0.0,
++                f64::from_bits(1),
++                1.0,
++                -7.0,
++                1e-120,
++                1e120,
++                -0.125,
++            ];
++            let c: Vec<_> = (0..(du + 1) * (dv + 1))
++                .map(|i| values[(i * 5 + i / 7) % values.len()])
++                .collect();
++            let p = Bernstein2::new(du, dv, c).unwrap();
++            for t in [0.0, 0.125, 0.5, 0.73, 1.0] {
++                for (along_u, (a, b)) in [(true, p.split_u(t)), (false, p.split_v(t))] {
++                    let (across, degree) = if along_u { (dv, du) } else { (du, dv) };
++                    for k in 0..=across {
++                        let at = |j: usize| {
++                            if along_u {
++                                j * (dv + 1) + k
++                            } else {
++                                k * (dv + 1) + j
++                            }
++                        };
++                        let mut row: Vec<_> = (0..=degree).map(|j| p.c[at(j)]).collect();
++                        for j in 0..=degree {
++                            assert_eq!(a.c[at(j)].to_bits(), row[0].to_bits());
++                            assert_eq!(b.c[at(degree - j)].to_bits(), row[degree - j].to_bits());
++                            row = row
++                                .windows(2)
++                                .map(|ab| (1.0 - t) * ab[0] + t * ab[1])
++                                .collect();
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     /// The tensor product of basis tables is the de Casteljau value at every grid point, to a
+     /// few ULPs of the coefficients' size, for each degree pair up to cubic by quartic.
+     #[test]
+diff --git a/solidcore/crates/solidcore-kernel/src/query/contact.rs b/solidcore/crates/solidcore-kernel/src/query/contact.rs
+index 53d7734e0f4fd0c4a39e5312ed849ead2b9802b3..f5e2fb03c11e9f0bf4de3b62dde2d2858894d73b 100644
+--- a/solidcore/crates/solidcore-kernel/src/query/contact.rs
++++ b/solidcore/crates/solidcore-kernel/src/query/contact.rs
+@@ -835,8 +835,8 @@ fn witness_from(
+     upper: &mut f64,
+     witness: &mut Option<[Point3; 2]>,
+ ) -> Result<()> {
+-    let (_, ua) = x.centre();
+-    let (_, ub) = y.centre();
++    let ua = x.centre_uv();
++    let ub = y.centre_uv();
+     let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), true)?;
+     let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), true)?;
+     for _ in 0..PROJECTIONS {
+@@ -913,7 +913,7 @@ fn point_in(
+             };
+             for piece in &fp.pieces {
+                 k.check_cancelled(OP)?;
+-                let (_, uv) = piece.centre();
++                let uv = piece.centre_uv();
+                 let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
+                     continue;
+                 };
+@@ -1657,7 +1657,7 @@ fn directed_penetration(
+         if on_trim == Some(false) {
+             continue;
+         }
+-        let (_, [u, v]) = piece.centre();
++        let [u, v] = piece.centre_uv();
+         let uv = Point2::new(u, v);
+         let point = fp.surface.evaluate_point(k, uv)?;
+         let (lo, hi) = piece.widened_box()?;
+diff --git a/solidcore/crates/solidcore-kernel/src/surface/distance_bound.rs b/solidcore/crates/solidcore-kernel/src/surface/distance_bound.rs
+index c17c64d8b0313f5ba728a38adc58fb0b5bbffac8..a7af41a609e5904f2130b4e9dfe7794a4d95e89a 100644
+--- a/solidcore/crates/solidcore-kernel/src/surface/distance_bound.rs
++++ b/solidcore/crates/solidcore-kernel/src/surface/distance_bound.rs
+@@ -101,18 +101,24 @@ impl Piece {
+         Ok((lo.map(|l| l - widen), hi.map(|u| u + widen)))
+     }
+ 
++    /// Parameter midpoint when the caller evaluates the defining surface directly.
++    pub(crate) fn centre_uv(&self) -> [f64; 2] {
++        let [u0, u1, v0, v1] = self.uv;
++        [0.5 * (u0 + u1), 0.5 * (v0 + v1)]
++    }
++
+     /// Its centre's Euclidean point about the point, and the centre's parameters.
+     pub(crate) fn centre(&self) -> ([f64; 3], [f64; 2]) {
+         let [x, y, z, w] = &self.h;
+         let wc = w.eval(0.5, 0.5);
+-        let [u0, u1, v0, v1] = self.uv;
++
+         (
+             [
+                 x.eval(0.5, 0.5) / wc,
+                 y.eval(0.5, 0.5) / wc,
+                 z.eval(0.5, 0.5) / wc,
+             ],
+-            [0.5 * (u0 + u1), 0.5 * (v0 + v1)],
++            self.centre_uv(),
+         )
+     }
+ 
+@@ -178,7 +184,7 @@ fn hull_bound(h: &[Bernstein2; 4], err: f64) -> Result<f64> {
+     let points = euclid_points(h);
+     let size = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs()));
+     let mut sum_points = [0.0_f64; 3];
+-    for e in &points {
++    for e in points.clone() {
+         for (t, v) in sum_points.iter_mut().zip(e) {
+             *t += v;
+         }
+@@ -200,7 +206,6 @@ fn hull_bound(h: &[Bernstein2; 4], err: f64) -> Result<f64> {
+         let u = [sx / len, sy / len, sz / len];
+         let u_len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(6));
+         let least = points
+-            .iter()
+             .map(|e| e[0] * u[0] + e[1] * u[1] + e[2] * u[2])
+             .fold(f64::INFINITY, f64::min);
+         let slack = 2.0 * widen * u_len + gamma(3) * size * 3.0 * u_len;
+@@ -220,7 +225,7 @@ fn hull_bound(h: &[Bernstein2; 4], err: f64) -> Result<f64> {
+ }
+ 
+ /// The Euclidean control points of the homogeneous coefficients `h`.
+-fn euclid_points(h: &[Bernstein2; 4]) -> Vec<[f64; 3]> {
++fn euclid_points(h: &[Bernstein2; 4]) -> impl Iterator<Item = [f64; 3]> + Clone + '_ {
+     let [x, y, z, w] = h;
+     x.coefficients()
+         .iter()
+@@ -228,7 +233,6 @@ fn euclid_points(h: &[Bernstein2; 4]) -> Vec<[f64; 3]> {
+         .zip(z.coefficients())
+         .zip(w.coefficients())
+         .map(|(((&a, &b), &c), &wi)| [a / wi, b / wi, c / wi])
+-        .collect()
+ }
+ 
+ /// How far a computed quotient `v / w` of coefficients within `err` may be from the exact one, the
+@@ -397,7 +401,7 @@ pub fn surface_solve_distance_lower_bound(
+                     Some(domain),
+                     point,
+                     want,
+-                ))
++                ));
+             }
+         };
+     }
+@@ -989,7 +993,12 @@ fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
+     let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+         (uk.first(), uk.last(), vk.first(), vk.last())
+     else {
+-        return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
++        return Err(SolidError::query(
++            OP,
++            QueryFailure::Defect {
++                why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span",
++            },
++        ));
+     };
+     Ok([u0, u1, v0, v1])
+ }
+diff --git a/solidcore/scripts/ci/panic-sites.tsv b/solidcore/scripts/ci/panic-sites.tsv
+index 8f034c564abb68abef6bbdde4aa22afa25e90a95..57ecb17d8b330ba3058b92630a5a1020d2c9a0f4 100644
+--- a/solidcore/scripts/ci/panic-sites.tsv
++++ b/solidcore/scripts/ci/panic-sites.tsv
+@@ -904,15 +904,14 @@ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chu
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	chunks	2	proven	chunks_mut(dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::mul	with_capacity	1	proven	Vec::with_capacity(other.c.len())	the length of a Vec already in memory
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::rows	chunks	1	proven	chunks(self.dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+-crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	1	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
+-crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_v	with_capacity	2	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
++crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_net	chunks	1	proven	chunks_mut(net)	net is dv + 1 or the nonempty coefficient count (du + 1) * (dv + 1), both degrees at most 128
++crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_net	chunks	2	proven	chunks_mut(net)	net is dv + 1 or the nonempty coefficient count (du + 1) * (dv + 1), both degrees at most 128
++crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_net	chunks	3	proven	chunks_mut(width)	width is 1 or dv + 1, with dv at most 128
++crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::split_net	chunks	4	proven	chunks_mut(width)	width is 1 or dv + 1, with dv at most 128
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::transpose	step_by	1	proven	step_by(self.dv + 1)	dv <= MAX_DEGREE (96), checked in new() and kept by every constructor, so dv + 1 is 1..=97
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Bernstein2::transpose	with_capacity	1	proven	Vec::with_capacity(self.c.len())	the length of a Vec already in memory
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	Binomials::new	windows	1	proven	windows(2)	constant non-zero size
+ crates/solidcore-kernel/src/offset/construction/bernstein.rs	eval_1d	windows	1	proven	windows(2)	constant non-zero size
+-crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	windows	1	proven	windows(2)	constant non-zero size
+-crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	with_capacity	1	proven	Vec::with_capacity(c.len())	the length of a Vec already in memory
+-crates/solidcore-kernel/src/offset/construction/bernstein.rs	split_1d	with_capacity	2	proven	Vec::with_capacity(c.len())	the length of a Vec already in memory
+ crates/solidcore-kernel/src/offset/construction/sheets.rs	greville	windows	1	proven	windows(DEGREE + 2)	constant non-zero size (DEGREE is a const)
+ crates/solidcore-kernel/src/offset/construction/sheets.rs	greville_of	windows	1	proven	windows(deg + 2)	window length deg + 2 is at least 2, never zero (deg is a spline degree)
+ crates/solidcore-kernel/src/offset/construction/sheets.rs	least_radius	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
