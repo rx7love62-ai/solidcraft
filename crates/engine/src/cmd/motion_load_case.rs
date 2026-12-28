@@ -177,6 +177,9 @@ fn faces_of(origin: &JointOrigin, side: &str) -> Vec<FaceRef> {
     };
     match &origin.snap {
         Snap::FaceCenter { face: f, .. } => face(f, "face").into_iter().collect(),
+        Snap::Point { slot_faces: Some(names), .. } => {
+            names.iter().map(|name| FaceRef { side: side.to_string(), occurrence, face: name.clone(), role: "face".to_string() }).collect()
+        }
         Snap::CircleCenter { face: f, end, .. } => face(f, "face").into_iter().chain(face(end, "end")).collect(),
         Snap::Edge { face: f, .. } => face(f, "edge_face").into_iter().collect(),
         Snap::BetweenFaces { a, b, .. } => {
