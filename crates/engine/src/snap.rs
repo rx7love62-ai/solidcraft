@@ -176,9 +176,9 @@ impl JointSlot {
     }
 }
 
-/// A joint can start halfway along an obround hole. Keep the ordinary picks
-/// first, including both end centres. The middle has no single edge.
-pub fn joint_slot_points(s: &Session, sel: &Sel, points: &[(SnapPoint, SnapSource)]) -> Vec<JointSlot> {
+/// A joint can start halfway along an obround hole. Replace only a coincident
+/// face centre: the slot can move away from it. Keep both round end picks.
+pub fn joint_slot_points(s: &Session, sel: &Sel, points: &mut Vec<(SnapPoint, SnapSource)>) -> Vec<JointSlot> {
     let Sel::Face { body, index, point } = sel else { return Vec::new() };
     let mut ends = points.iter().filter(|(p, from)| p.kind == SnapKind::Centre && from.edge.is_some() && &p.body == body);
     let Some(normal) = ends.next().and_then(|(_, from)| from.normal) else { return Vec::new() };
@@ -187,14 +187,17 @@ pub fn joint_slot_points(s: &Session, sel: &Sel, points: &[(SnapPoint, SnapSourc
     }
     let Ok(st) = s.world_state() else { return Vec::new() };
     let Some(b) = st.body(body) else { return Vec::new() };
-    slot_middles(&b.body, *index)
+    let same = |p: &SnapPoint, at: Vec3| p.at.dist(at) <= SAME_PLACE * (1.0 + at.len());
+    let slots: Vec<_> = slot_middles(&b.body, *index)
         .into_iter()
-        .filter(|(at, _)| !points.iter().any(|(p, _)| p.at.dist(*at) <= SAME_PLACE * (1.0 + at.len())))
+        .filter(|(at, _)| !points.iter().any(|(p, _)| p.kind != SnapKind::FaceCentre && same(p, *at)))
         .map(|(at, [a, b])| JointSlot {
             point: SnapPoint { at, kind: SnapKind::Middle, body: body.clone() },
             source: SnapSource { face: Some(*point), normal: Some(normal), edge: None, slot_faces: Some([*index, a, b]) },
         })
-        .collect()
+        .collect();
+    points.retain(|(p, _)| p.kind != SnapKind::FaceCentre || !slots.iter().any(|slot| same(p, slot.point.at)));
+    slots
 }
 
 /// The points found on an item as snap points, a point found twice kept once.

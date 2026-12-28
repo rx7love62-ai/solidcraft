@@ -5756,6 +5756,27 @@ fn joint_slot_middle_switches_to_the_hovered_copy_at_the_same_place() {
     assert!(picked.param["slot_faces"].is_array(), "{picked:?}");
 }
 
+#[test]
+fn joint_slot_middle_tracks_an_edit_from_the_plates_face_centre() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.run("component.create", json!({"name":"A","grounded":true})).unwrap();
+    // The plate and the opening both start at (9, 6) in plan.
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-1,-4,0]})).unwrap();
+    app.run("component.activate", json!({"component":"root"})).unwrap();
+    let (mut app, body, point) = slot_picker(app, 0.0, "joint.origin");
+    assert_eq!(app.viewport.woken.points.iter().filter(|p| p.at.dist(point) < 1e-8).count(), 1);
+    let sel = woken_pick(&app, true, Sel::Vertex { body: body.clone(), point });
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point }, sel);
+    let d = app.dialog.take().unwrap();
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    app.run("parameters.change", json!({"name":"slot_end","expression":"16 mm"})).unwrap();
+    let origin = &app.session.doc.assembly.origins[0].origin;
+    let frame = solidcraft_engine::doc::joints::resolve_origin(&app.session.doc, &app.session.model.state(), origin).unwrap();
+    assert!(Vec3::new(frame[3][0], frame[3][1], frame[3][2]).dist(Vec3::new(10.0, 6.0, 0.0)) < 1e-6);
+}
+
 /// A pin placed by a named Joint Origin on the underside must travel with the opening.
 #[test]
 fn joint_slot_middle_moves_a_pin_with_a_named_origin_on_the_back() {

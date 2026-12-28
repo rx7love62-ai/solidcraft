@@ -187,8 +187,8 @@ fn joint_slot_middle_keeps_both_end_centres_and_takes_the_selected_rim_normal() 
     let s = slot_plate([12, 16], [0, 0]);
     for (z, normal) in [(0.0, -Vec3::Z), (3.0, Vec3::Z)] {
         let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
-        let ordinary = snap_points_from(&s, &rim);
-        let slots = crate::snap::joint_slot_points(&s, &rim, &ordinary);
+        let mut ordinary = snap_points_from(&s, &rim);
+        let slots = crate::snap::joint_slot_points(&s, &rim, &mut ordinary);
         let [slot] = slots.as_slice() else { panic!("{slots:?}") };
         for end in [Vec3::new(0.0, 0.0, z), Vec3::new(12.0, 16.0, z)] {
             assert!(ordinary.iter().any(|(p, _)| p.kind == SnapKind::Centre && p.at.dist(end) < 1e-9));
@@ -206,7 +206,7 @@ fn joint_slot_middle_keeps_both_end_centres_and_takes_the_selected_rim_normal() 
 fn joint_slot_middle_rejects_a_missing_wall_and_leaves_ordinary_points_fixed() {
     let mut s = slot_plate([12, 16], [0, 0]);
     let rim = face(&s, |p| p.z.abs() < 1e-9);
-    let slots = crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim));
+    let slots = crate::snap::joint_slot_points(&s, &rim, &mut snap_points_from(&s, &rim));
     let [slot] = slots.as_slice() else { panic!("{slots:?}") };
     let names = slot.source.slot_names(&s, &slot.point.body).unwrap();
     let mut origin = json!({"name":"Bottom","occurrence":0,"point":[6,8,0],"z":[0,0,-1]});
@@ -229,10 +229,24 @@ fn joint_slot_middle_rejects_a_missing_wall_and_leaves_ordinary_points_fixed() {
 }
 
 #[test]
+fn joint_slot_middle_keeps_the_slot_when_the_plate_is_centred_on_it() {
+    let s = slot_plate([3, 9], [23, 9]);
+    let rim = face(&s, |p| p.z.abs() < 1e-9);
+    let at = Vec3::new(13.0, 9.0, 0.0);
+    let mut points = snap_points_from(&s, &rim);
+    assert!(points.iter().any(|(p, _)| p.kind == SnapKind::FaceCentre && p.at.dist(at) < 1e-8));
+    let slots = crate::snap::joint_slot_points(&s, &rim, &mut points);
+    let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+    assert!(slot.point.at.dist(at) < 1e-9 && slot.source.slot_names(&s, &slot.point.body).is_some());
+    assert!(!points.iter().any(|(p, _)| p.at.dist(at) < 1e-8));
+    assert_eq!(points.iter().filter(|(p, _)| p.kind == SnapKind::Centre).count(), 2);
+}
+
+#[test]
 fn joint_slot_middle_needs_one_closed_slot() {
     for (s, z) in [(plate(), 10.0), (slot_plate([-20, 0], [20, 0]), 3.0)] {
         let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
-        assert!(crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim)).is_empty());
+        assert!(crate::snap::joint_slot_points(&s, &rim, &mut snap_points_from(&s, &rim)).is_empty());
     }
 }
 

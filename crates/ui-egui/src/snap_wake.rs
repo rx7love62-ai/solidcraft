@@ -241,10 +241,10 @@ fn offered(app: &SolveApp, item: &Sel) -> Woken {
     use crate::dialogs::Kind;
     use crate::dialogs_assembly::Asm;
     let model = in_model(app, item);
-    let from = solidcraft_engine::snap::snap_points_from(&app.session, &model);
+    let mut from = solidcraft_engine::snap::snap_points_from(&app.session, &model);
     let mut w = Woken { item: Some(item.clone()), revision: app.session.revision, ..Default::default() };
     if joint_input(app) && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_) | Asm::JointOrigin { .. }))) {
-        w.slots = solidcraft_engine::snap::joint_slot_points(&app.session, &model, &from);
+        w.slots = solidcraft_engine::snap::joint_slot_points(&app.session, &model, &mut from);
     }
     w.rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
     w.points = from.into_iter().map(|(p, _)| p).chain(w.slots.iter().map(|slot| slot.point.clone())).collect();
