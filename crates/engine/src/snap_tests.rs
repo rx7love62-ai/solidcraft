@@ -243,6 +243,30 @@ fn joint_slot_middle_keeps_the_slot_when_the_plate_is_centred_on_it() {
 }
 
 #[test]
+fn joint_slot_middle_checks_the_real_rim_axis_and_the_selected_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":3,"width":50,"height":42,"corner":[0,-12,-12]}));
+    run(&mut s, "sketch.create", json!({"plane":"YZ","offset":3}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0":[0,0],"p1":[12,16],"width":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":3,"direction":"negative","operation":"cut","profiles":"all"}));
+    let rim = face(&s, |p| (p.x - 3.0).abs() < 1e-9);
+    let slots = crate::snap::joint_slot_points(&s, &rim, &mut snap_points_from(&s, &rim));
+    let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+    let names = slot.source.slot_names(&s, &slot.point.body).unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[60,60,60],"body_name":"Other"}));
+    let mut p = json!({"name":"Turn","body":slot.point.body,"point":[3,6,8],"slot_faces":names,"x":[0,0,1]});
+    run(&mut s, "joint.origin", p.clone());
+    p["name"] = json!("Parallel");
+    p["x"] = json!([1, 0, 0]);
+    assert!(s.execute("joint.origin", &p).is_err());
+    p["x"] = json!([0, 0, 1]);
+    p["body"] = json!("Other");
+    assert!(s.execute("joint.origin", &p).is_err());
+    assert_eq!(s.doc.assembly.origins.len(), 1);
+}
+
+#[test]
 fn joint_slot_middle_needs_one_closed_slot() {
     for (s, z) in [(plate(), 10.0), (slot_plate([-20, 0], [20, 0]), 3.0)] {
         let rim = face(&s, |p| (p.z - z).abs() < 1e-9);

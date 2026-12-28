@@ -2340,12 +2340,6 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                 None | Some(Value::Null) => None,
                 Some(x) => Some(direction3(x).map(local_dir).ok_or_else(|| bad(cmd, "a point origin's `x` is a direction [x, y, z]"))?),
             };
-            // An x along z (or no direction at all) would leave the frame's turn to chance.
-            if let Some(x) = x
-                && (!x.is_finite() || x.cross(z.unwrap_or(Vec3::Z)).len() <= 1e-9 * x.len().max(1.0))
-            {
-                return Err(bad(cmd, "a point origin's `x` must be a direction off its z axis"));
-            }
             let slot_faces = v
                 .get("slot_faces")
                 .filter(|f| !f.is_null())
@@ -2448,7 +2442,16 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
     }
     let secondary_axis = matches!(&o.snap, Snap::CircleCenter { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. });
     match settle(s, o, v, cmd) {
-        Ok(o) => Ok(o),
+        Ok(o) => {
+            // Check the point's requested x against its actual z. For a slot this is the
+            // resolved rim normal; for an ordinary point the default is still +Z.
+            if let Snap::Point { x: Some(x), z, .. } = &o.snap
+                && (!x.is_finite() || x.cross(z.unwrap_or(Vec3::Z)).len() <= 1e-9 * x.len().max(1.0))
+            {
+                return Err(bad(cmd, "a point origin's `x` must be a direction off its z axis"));
+            }
+            Ok(o)
+        }
         // A circle given by its centre, where no face lies (#393): that end of the cylinder, by
         // its face's name and its end's (a face without a name: the point and axis there).
         Err(e) if what == "circle" => {
@@ -2639,7 +2642,14 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
     let m = joints::resolve_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
     // A replay may supply the original point after the slot changed. Save the current
     // rim's position and outward normal for readers that only understand a fixed point.
-    if let Snap::Point { slot_faces: Some(_), point, z, .. } = &mut o.snap {
+    if let Snap::Point { slot_faces: Some(names), point, z, .. } = &mut o.snap {
+        // Resolution already requires the three exact faces on one body. An explicit
+        // body (canonicalised by picked_placement) must own that opening too.
+        if let Some(body) = v.get("body").and_then(Value::as_str)
+            && !st.body(body).is_some_and(|b| (0..b.body.topology().face_count()).any(|i| solidcraft_doc::naming::face_has_name(b, i, &names[0])))
+        {
+            return Err(bad(cmd, "the slot is not on the selected body"));
+        }
         *point = Vec3::new(m[3][0], m[3][1], m[3][2]);
         *z = Some(Vec3::new(m[2][0], m[2][1], m[2][2]));
     }
