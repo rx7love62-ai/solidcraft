@@ -94,6 +94,8 @@ macro_rules! design_preferences {
             heal_tolerance_defects: bool = true, PAGE_DESIGN => check_id("prefs.heal_tolerance_defects");
             /// Whether the browser's Origin folder shows in designs that don't keep its eye themselves.
             hide_origin: OriginDisplay = OriginDisplay::default(), PAGE_DESIGN;
+            /// Let an unmodified click in the view confirm Insert Design at the pointer.
+            insert_design_by_click: bool = false, PAGE_DESIGN => check_id_help("prefs.insert_design_by_click", "prefs.insert_design_by_click_help");
             /// Insert Design lists the designs open in other tabs, each inserted with one click, then
             /// Browse… for a file (#8570). Off: it opens the file picker at once, as before.
             insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id_help("settings.insert_lists_open_designs", "settings.insert_lists_open_designs_tip");

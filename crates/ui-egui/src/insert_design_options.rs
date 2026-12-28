@@ -76,7 +76,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if !ask.request.configuration_is_current(app) {
-        app.set_status(app.tr("insert_design.configuration_target_changed").to_string(), true);
+        app.set_status(ask.request.target_changed(app), true);
         return;
     }
     let file = std::path::Path::new(&ask.request.path)

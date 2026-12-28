@@ -149,7 +149,7 @@ pub struct Request {
     pub new_tab: bool,
     /// Interactive Insert Design reads the saved configuration rows before inserting anything.
     pub(crate) choose_configuration: bool,
-    /// A change of configuration is only for the assembly shown when the picker was requested.
+    /// A configuration change or a point picked in the view belongs to that assembly snapshot.
     pub(crate) configuration_document: Option<Arc<Document>>,
     /// Whether this queued request belongs to a confined caller acting on the active design, so
     /// `start` re-checks the shown design's path against `scope` before running (#26031).
@@ -226,6 +226,21 @@ impl Request {
         self.configuration_document
             .as_ref()
             .is_none_or(|document| self.tab == Some(app.docs.current_tab()) && Arc::ptr_eq(document, &app.session.doc))
+    }
+    /// Only a view click pins an Insert Design request to the assembly snapshot. A scripted
+    /// translation and the panel's ordinary OK retain their existing framing behaviour.
+    fn placed_in_view(&self) -> bool {
+        self.kind == Kind::InsertDesign && self.configuration_document.is_some()
+    }
+    fn remember_structure_choice(&self, app: &mut SolveApp) {
+        app.insert_design_keeps_components = self.options.get("structure").and_then(Value::as_bool).unwrap_or(false);
+    }
+    pub(crate) fn target_changed(&self, app: &SolveApp) -> String {
+        if self.placed_in_view() {
+            tr!(app, "insert_design.place_target_changed").to_string()
+        } else {
+            tr!(app, "insert_design.configuration_target_changed").to_string()
+        }
     }
     /// An open into a new tab of its own (`doc.open` with `new_tab: true` or `tab`).
     pub(crate) fn opens_own_tab(&self) -> bool {
@@ -637,6 +652,16 @@ fn browser_progress(r: &Running) -> Option<&BrowserProgress> {
 }
 
 impl FileLoad {
+    /// Showing the requesting tab refreshes its views. Carry the pending click over just
+    /// that jump, never over an intervening edit or onto a different session's document.
+    pub(crate) fn placement_view_changed(&mut self, tab: u64, session: &Session, before: u64) {
+        for r in self.running.iter_mut().chain(&mut self.waiting) {
+            if r.request.placed_in_view() && r.request.tab == Some(tab) && r.base_revision == before && Arc::ptr_eq(&r.base, &session.doc) {
+                r.base_revision = session.revision;
+            }
+        }
+    }
+
     /// The shell claims only the meshing phase of a staged design open. The
     /// scratch session owns every mesh cell until the matching request lands.
     pub fn browser_mesh_work(&mut self) -> Option<(u64, Arc<solidcraft_engine::doc::ModelState>)> {
@@ -1085,7 +1110,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 let (command, params) = request.command();
                 let r = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
                 if r.is_ok() {
-                    app.fit_view();
+                    if request.placed_in_view() {
+                        request.remember_structure_choice(app);
+                    } else {
+                        app.fit_view();
+                    }
                     if request.note.is_none()
                         && let Some(note) = linked_signing_note(&request.path)
                     {
@@ -1609,7 +1638,7 @@ fn start(app: &mut SolveApp) {
         return;
     }
     if !request.configuration_is_current(app) {
-        let error = app.tr("insert_design.configuration_target_changed").to_string();
+        let error = request.target_changed(app);
         crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Failed(error.clone()));
         app.set_status(error.clone(), true);
         request.answer(Err(error));
@@ -2819,6 +2848,9 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,
+        // A view click is tied to its original assembly. Let land_now validate that snapshot
+        // or discard a stale result instead of reading the part again for another revision.
+        _ if r.request.placed_in_view() => Land::Now,
         _ if !r.request.configuration_is_current(app) => Land::Now,
         _ if job.as_ref().is_ok_and(|made| made.configurations.is_some()) => Land::Now,
         _ if r.matches(&app.session) || r.request.tries >= MAX_TRIES => Land::Now,
@@ -3006,7 +3038,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         app.file_load.warm = None;
     }
     if !running.request.configuration_is_current(app) {
-        job = Err(app.tr("insert_design.configuration_target_changed").to_string().into());
+        job = Err(running.request.target_changed(app).into());
     }
     if !running.cancelled()
         && let Ok(made) = &mut job
@@ -3197,7 +3229,17 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // Shown as its bodies are meshed, framed from their outlines meanwhile; its Home
                     // picture is drawn once they all are.
                     let camera = app.cam;
-                    crate::open_meshing::start(app, (request.kind == Kind::Open && made.thumbnail).then(|| request.path.clone()));
+                    if request.placed_in_view() {
+                        request.remember_structure_choice(app);
+                        // Leave the clicked point under the pointer. Reuse ready meshes, without
+                        // fitting the whole assembly now or when the new meshes finish.
+                        app.open_meshing_next = false;
+                        app.pending_fit = None;
+                        crate::open_meshing::keep_camera(app);
+                        crate::open_meshing::resume_if_cold(app, true);
+                    } else {
+                        crate::open_meshing::start(app, (request.kind == Kind::Open && made.thumbnail).then(|| request.path.clone()));
+                    }
                     // In place of the saved model the person may have turned around: their view stays.
                     if provisional.is_some() {
                         app.cam = camera;

@@ -392,6 +392,7 @@ impl SolveApp {
     /// The active design's revision moved from `before` to `after` only to refresh the views
     /// (a tab shown again): its jobs were not computed for an older design.
     pub(crate) fn jobs_view_changed(&mut self, before: u64, after: u64) {
+        self.file_load.placement_view_changed(self.docs.current_tab(), &self.session, before);
         if let Some(job) = &mut self.deferred
             && job.revision == before
         {

@@ -3626,9 +3626,14 @@ impl SolveApp {
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
-        self.pick_open(|app, path| {
+        let tab = self.docs.active_tab();
+        self.pick_open(move |app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
+                if tab != app.docs.current_tab() {
+                    app.set_status(tr!(app, "insert_design.place_target_changed").to_string(), true);
+                    return;
+                }
                 dialogs_insert_design::open(app, &path, None);
             } else if matches!(solidcraft_engine::plugin::importer_for(&app.session, &path, None), Ok(Some(_)))
                 && !solidcraft_engine::io::is_step_path(&path)
@@ -3646,6 +3651,12 @@ impl SolveApp {
     /// status line once it is in; `options`: how a linked design that has components comes in
     /// ([`linked_source::insert_design_options`]).
     pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
+        let request = self.insert_design_request(path, note, options);
+        // A request that could not be queued has said why in the status line.
+        let _ = file_load::begin_request(self, request);
+    }
+
+    pub(crate) fn insert_design_request(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) -> file_load::Request {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
         request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
         request.note = note;
@@ -3654,8 +3665,7 @@ impl SolveApp {
         for (key, on) in options {
             request.options.insert((*key).into(), json!(on));
         }
-        // A request that could not be queued has said why in the status line.
-        let _ = file_load::begin_request(self, request);
+        request
     }
 
     /// A command that needs one choice from a short list: its menu under the button that started it

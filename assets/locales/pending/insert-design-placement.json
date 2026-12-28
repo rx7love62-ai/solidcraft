@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "insert_design.place_hint": "انقر في العرض لوضع أصل التصميم، أو اختر موافق لمطابقة الأصلين.",
+    "insert_design.place_target_changed": "تغيّر التجميع. افتح أداة إدراج التصميم من جديد.",
+    "insert_design.place_unavailable": "يتعذر الوضع هنا. غيّر زاوية العرض أو اختر موافق لمطابقة الأصلين.",
+    "prefs.insert_design_by_click": "النقر لوضع تصميم مرتبط",
+    "prefs.insert_design_by_click_help": "عند إدراج تصميم، انقر في العرض لوضعه. يضعه زر موافق عند أصل المكوّن النشط."
+  },
+  "de": {
+    "insert_design.place_hint": "In die Ansicht klicken, um den Ursprung zu platzieren. OK legt die Ursprünge aufeinander.",
+    "insert_design.place_target_changed": "Die Baugruppe hat sich geändert. Öffne „Konstruktion einfügen“ erneut.",
+    "insert_design.place_unavailable": "Platzieren ist hier nicht möglich. Ändere die Ansicht oder lege die Ursprünge mit OK aufeinander.",
+    "prefs.insert_design_by_click": "Verknüpfte Konstruktion per Klick platzieren",
+    "prefs.insert_design_by_click_help": "Beim Einfügen einer Konstruktion zum Platzieren in die Ansicht klicken. OK verwendet weiterhin den Ursprung der aktiven Komponente."
+  },
+  "en": {
+    "insert_design.place_hint": "Click in the view to place the design’s origin. OK aligns the two origins.",
+    "insert_design.place_target_changed": "The assembly changed. Open Insert Design again.",
+    "insert_design.place_unavailable": "Cannot place the design here. Change the view or choose OK to align the origins.",
+    "prefs.insert_design_by_click": "Click to place a linked design",
+    "prefs.insert_design_by_click_help": "In Insert Design, click in the view to place the linked design. OK still uses the active component’s origin."
+  },
+  "he": {
+    "insert_design.place_hint": "לחיצה בתצוגה ממקמת את ראשית התכנון. אישור מצמיד את שתי נקודות הראשית.",
+    "insert_design.place_target_changed": "ההרכבה השתנתה. יש לפתוח שוב את הוספת תכן.",
+    "insert_design.place_unavailable": "אי אפשר למקם כאן את התכנון. יש לשנות את התצוגה או לבחור באישור להצמדת נקודות הראשית.",
+    "prefs.insert_design_by_click": "מיקום תכנון מקושר בלחיצה",
+    "prefs.insert_design_by_click_help": "בהוספת תכנון אפשר ללחוץ בתצוגה כדי למקם אותו. אישור מציב אותו בראשית הרכיב הפעיל."
+  },
+  "ja": {
+    "insert_design.place_hint": "画面上でクリックした位置に部品の原点を置きます。［OK］で親の原点に合わせます。",
+    "insert_design.place_target_changed": "アセンブリが変更されました。［デザインを挿入］をやり直してください。",
+    "insert_design.place_unavailable": "ここには配置できません。表示方向を変えるか、［OK］で原点を合わせてください。",
+    "prefs.insert_design_by_click": "クリックでリンクされたデザインを配置する",
+    "prefs.insert_design_by_click_help": "「デザインを挿入」で画面をクリックすると、その位置に配置します。OK を押すとアクティブ部品の原点に配置します。"
+  },
+  "ko": {
+    "insert_design.place_hint": "뷰에서 클릭한 위치에 설계의 원점을 배치합니다. 확인을 누르면 두 원점이 일치합니다.",
+    "insert_design.place_target_changed": "조립품이 변경되었습니다. 설계 삽입을 다시 여세요.",
+    "insert_design.place_unavailable": "여기에 배치할 수 없습니다. 뷰를 변경하거나 확인을 눌러 원점을 맞추세요.",
+    "prefs.insert_design_by_click": "클릭하여 연결된 설계 배치",
+    "prefs.insert_design_by_click_help": "설계 삽입 중 뷰를 클릭하여 배치합니다. 확인을 누르면 활성 구성요소의 원점에 배치합니다."
+  },
+  "vi": {
+    "insert_design.place_hint": "Nhấp trong khung nhìn để đặt gốc tọa độ của thiết kế. Chọn OK để hai gốc trùng nhau.",
+    "insert_design.place_target_changed": "Cụm lắp ráp đã thay đổi. Hãy mở lại Chèn thiết kế vào cụm.",
+    "insert_design.place_unavailable": "Không thể đặt thiết kế ở đây. Đổi góc nhìn hoặc chọn OK để hai gốc trùng nhau.",
+    "prefs.insert_design_by_click": "Nhấp để đặt thiết kế liên kết",
+    "prefs.insert_design_by_click_help": "Khi chèn thiết kế, nhấp trong khung nhìn để đặt thiết kế. OK vẫn đặt tại gốc của thành phần đang hoạt động."
+  },
+  "zh": {
+    "insert_design.place_hint": "在视图中单击以放置设计原点。单击“确定”使两个原点重合。",
+    "insert_design.place_target_changed": "装配体已更改。请重新打开“插入设计”。",
+    "insert_design.place_unavailable": "无法在此处放置设计。请更改视图或单击“确定”使原点重合。",
+    "prefs.insert_design_by_click": "单击以放置链接的设计",
+    "prefs.insert_design_by_click_help": "插入设计时，单击视图即可放置链接的设计。单击“确定”仍会将其放置在活动零部件的原点。"
+  }
+}

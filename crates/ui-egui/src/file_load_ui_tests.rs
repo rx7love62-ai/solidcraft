@@ -2497,6 +2497,133 @@ fn insert_design_configuration_source(path: &std::path::Path) -> (Session, u64) 
 }
 
 #[test]
+fn insert_design_view_click_only_places_when_enabled() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    assert!(!h.app.preferences.insert_design_by_click);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.));
+    let proj = crate::viewport::projection(&h.app, rect);
+    for enabled in [false, true] {
+        h.app.preferences.insert_design_by_click = enabled;
+        crate::dialogs_insert_design::open(&mut h.app, "not-loaded.sc", None);
+        assert_eq!(crate::dialogs_insert_design::click(&mut h.app, &proj, rect.center()), enabled);
+        assert_eq!(h.app.dialog.as_ref().unwrap().confirm, enabled);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(3);
+        assert!(h.app.dialog.is_none() && h.app.file_load.idle() && h.app.session.undo.is_empty());
+    }
+}
+
+#[test]
+fn insert_design_places_the_chosen_row_at_the_click_in_one_undo_step() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.insert_design_by_click = true;
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    let (_, long) = insert_design_configuration_source(&h.dir.join("family.sc"));
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let point = json!({"world": [-15, 0, 10]});
+    h.step(&json!({"camera": {"yaw": 0, "pitch": 0}})).unwrap();
+    for cancel in [true, false] {
+        h.step(&json!({"choose_file": "family.sc"})).unwrap();
+        h.app.start("component.insert_design");
+        h.frames(3);
+        let camera = h.app.cam;
+        h.step(&json!({"move": point})).unwrap();
+        h.frames(6);
+        if cancel && let Some(dir) = std::env::var_os("SOLIDCRAFT_PLACEMENT_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join("insert-panel.png")).unwrap();
+        }
+        assert!(h.app.file_load.idle() && h.app.insert_design_options.is_none());
+        h.step(&json!({"click": point})).unwrap();
+        h.settle();
+        assert!(h.app.insert_design_options.is_some());
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+        assert_eq!(h.app.session.undo.len(), undo);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.settle();
+            assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
+            assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+            continue;
+        }
+        h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+        h.step(&json!({"widget": "Long"})).unwrap();
+        h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.cam, camera, "the view stays put after placing the design");
+    }
+    let s = &h.app.session;
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(s.doc.links.values().next().unwrap().configuration, Some(long));
+    let id = s.doc.occurrences.first().unwrap().id;
+    let world = s.occurrence_placement(&[id]).unwrap().world;
+    let at = solidcraft_engine::doc::apply_point(&world, cad_values::Vec3::ZERO);
+    assert!((at - cad_values::Vec3::new(-15.0, 0.0, 10.0)).len() < 1e-3, "{at:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.links.is_empty() && h.app.session.doc.occurrences.is_empty());
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.occurrence_placement(&[id]).unwrap().world, world);
+}
+
+#[test]
+fn insert_design_click_waits_for_the_assembly_tab_that_requested_it() {
+    place_while_switching_tabs(false);
+}
+
+#[test]
+fn insert_design_click_rejects_an_edit_despite_returning_to_the_same_tab() {
+    place_while_switching_tabs(true);
+}
+
+fn place_while_switching_tabs(edit: bool) {
+    let dir = scratch(if edit { "changed-link" } else { "placed-link" });
+    let path = large_design(&dir, 0);
+    let mut w = Win::new();
+    w.app.preferences.insert_design_by_click = true;
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    crate::dialogs_insert_design::open(&mut w.app, &path, None);
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    let (started, release) = hold_next(&mut w);
+    let at = w.app.viewport.rect.unwrap().center() - vec2(80.0, 40.0);
+    w.gesture(&[at]);
+    frames_until(&mut w, "the click submits the insertion", |app| app.file_load.busy());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+    // The first switch back is during the read, the second after the worker has finished.
+    crate::documents::switch(&mut w.app, 0);
+    if edit {
+        w.app.run("solid.sphere", json!({"diameter": 4, "center": [-80, 0, 0]})).unwrap();
+    }
+    let original = w.app.session.doc.clone();
+    let undo = w.app.session.undo.len();
+    crate::documents::switch(&mut w.app, 1);
+    release.send(()).unwrap();
+    frames_until(&mut w, "waiting for the requesting tab", |app| crate::operations::current(app).iter().any(|op| op.waiting));
+    assert!(w.app.session.doc.links.is_empty() && w.app.session.undo.is_empty());
+    crate::documents::switch(&mut w.app, 0);
+    assert!(std::sync::Arc::ptr_eq(&w.app.session.doc, &original));
+    frames_until(&mut w, "the link lands in its assembly", |app| app.file_load.idle());
+    if edit {
+        assert!(std::sync::Arc::ptr_eq(&w.app.session.doc, &original));
+        assert!(w.app.session.doc.links.is_empty());
+        assert_eq!(w.app.session.undo.len(), undo);
+    } else {
+        assert_eq!(w.app.session.doc.links.len(), 1, "{:?}", w.app.status);
+        assert_eq!(w.app.session.undo.len(), undo + 1);
+        let placed = &w.app.session.doc.occurrences.first().unwrap().transform;
+        assert!(!solidcraft_engine::doc::is_identity(placed));
+    }
+    crate::documents::switch(&mut w.app, 1);
+    assert!(w.app.session.doc.links.is_empty() && w.app.session.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn insert_design_configuration_picker_uses_the_chosen_row_or_the_saved_state() {
     for choice in [None, Some("Long"), Some("Saved state")] {
         let mut h = crate::scenario::Harness::new();

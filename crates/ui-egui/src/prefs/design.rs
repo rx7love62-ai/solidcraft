@@ -361,6 +361,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = setting::insert_lists_open_designs(app, ui);
             crate::scenario::publish_target("prefs:insert_lists_open_designs", response.rect);
             crate::scenario::publish_target("dialog:Insert Design lists the designs open in other tabs first", response.rect);
+            let response = setting::insert_design_by_click(app, ui).backing_on_hover_text(tr!(app, "prefs.insert_design_by_click_help"));
+            crate::scenario::publish_target("prefs:insert_design_by_click", response.rect);
             // Tabs and the Browser's top row named after the design's file (#7267).
             let response = setting::names_from_file(app, ui);
             crate::scenario::publish_target("prefs:names_from_file", response.rect);

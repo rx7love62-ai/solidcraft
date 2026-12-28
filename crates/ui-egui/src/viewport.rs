@@ -14793,7 +14793,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && !last_release_moved_value
         {
-            if crate::sketch_move_ui::anchor_click(app, &proj, p) {
+            if app.tool.is_none() && mods.is_none() && crate::dialogs_insert_design::click(app, &proj, p) {
+                // The click places the linked design, even over a body, without selecting it.
+            } else if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
