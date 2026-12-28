@@ -18,6 +18,69 @@ fn near(value: &Value, expected: f64) {
     assert!((value.as_f64().unwrap() - expected).abs() < 1e-6, "{value} != {expected}");
 }
 
+#[test]
+fn hide_all_origins_keeps_item_eyes_and_hides_even_a_copy_under_a_hidden_parent() {
+    use crate::origins;
+    let mut s = Session::default();
+    let (parent, first) = created(&mut s, "Assembly");
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "component.activate", json!({"component":0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component":parent,"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+    let one = origins::folder(&[first, child]);
+    let two = origins::folder(&[second, child]);
+    run(&mut s, "browser.visibility", json!({"tree_folders":[one,two],"visible":true}));
+    run(&mut s, "browser.visibility", json!({"items":["XY",origins::key(&[second, child],"X")],"visible":false}));
+    run(&mut s, "browser.visibility", json!({"paths":[[second]],"visible":false}));
+    assert_eq!(s.shown_component_origins().len(), 7);
+    let before = s.visibility.clone();
+    let steps = s.undo.len();
+    let reply = run(&mut s, "browser.hide_all_origins", json!({}));
+    assert_eq!(reply["changed"], 3);
+    assert_eq!(reply["visible"], false);
+    assert_eq!(s.visibility.origin_hidden, Some(true));
+    assert!(s.shown_component_origins().is_empty());
+    assert_eq!(s.visibility.hidden_origin, before.hidden_origin);
+    assert_eq!(s.visibility.hidden_occurrences, before.hidden_occurrences);
+    assert_eq!(run(&mut s, "browser.hide_all_origins", json!({}))["changed"], 0);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.visibility, before);
+    run(&mut s, "edit.redo", json!({}));
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("origins.sc");
+    run(&mut s, "file.save_as", json!({"path":saved.to_string_lossy()}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":saved.to_string_lossy()}));
+    assert_eq!(reopened.visibility, s.visibility);
+    run(&mut reopened, "browser.visibility", json!({"paths":[[second]],"visible":true}));
+    assert!(reopened.shown_component_origins().is_empty());
+    run(&mut reopened, "browser.visibility", json!({"tree_folders":[two],"visible":true}));
+    assert_eq!(reopened.shown_component_origins().len(), 6, "the copy's X axis stays hidden");
+    assert!(reopened.folder_hidden(&one));
+    assert_eq!(reopened.visibility.origin_hidden, Some(true));
+}
+
+#[test]
+fn hide_all_origins_leaves_construction_sketches_and_joint_origins_alone() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.point", json!({"point":[25,5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.point.three_planes", json!({"a":"XY","b":"XZ","c":"YZ","name":"Pin"}));
+    // A construction plane can have the same name as the origin point.
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"O"}));
+    run(&mut s, "joint.origin", json!({"name":"Seat","occurrence":0,"point":[1,2,3]}));
+    let doc = s.doc.clone();
+    let mut expected = s.visibility.clone();
+    expected.origin_hidden = Some(true);
+    run(&mut s, "browser.hide_all_origins", json!({}));
+    assert!(Arc::ptr_eq(&s.doc, &doc));
+    assert_eq!(s.visibility, expected);
+    assert!(s.construction_visible("O") && s.construction_visible("Pin"));
+    assert!(crate::view::sketch_shown(&s, sketch));
+    assert!(s.joint_origin_drawn("Seat"));
+}
+
 /// Nested and repeated placements each keep their own Origin: the same item under different
 /// paths resolves at its own placement, folders and items follow the browser's eyes, and the
 /// saved state round-trips, undoes and prunes with the placements (#7313).

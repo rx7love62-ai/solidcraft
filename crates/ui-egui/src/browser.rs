@@ -1210,6 +1210,7 @@ pub fn origin_items(app: &SolveApp) -> Vec<Item> {
     vec![
         Item::action("ui.origin", "Show/Hide", "eye").key("V"),
         Item::action("ui.originAll", "Show All", "eye"),
+        crate::context_menu::cmd(app, "browser.hide_all_origins", "Hide All Origins"),
         Item::action("ui.originPart", if planes { "Hide Planes" } else { "Show Planes" }, "plane")
             .with(json!({ "keys": ["XY", "XZ", "YZ"], "show": !planes })),
         Item::action("ui.originPart", if axes { "Hide Axes" } else { "Show Axes" }, "axis").with(json!({ "keys": ["X", "Y", "Z"], "show": !axes })),

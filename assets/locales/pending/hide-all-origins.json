@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.browser_hide_all_origins": "Hide All Origins"
+  },
+  "ar": {
+    "cmd.browser_hide_all_origins": "إخفاء جميع نقاط الأصل"
+  },
+  "de": {
+    "cmd.browser_hide_all_origins": "Alle Ursprünge ausblenden"
+  },
+  "he": {
+    "cmd.browser_hide_all_origins": "הסתרת כל ראשיות הצירים"
+  },
+  "ja": {
+    "cmd.browser_hide_all_origins": "すべての原点を非表示"
+  },
+  "ko": {
+    "cmd.browser_hide_all_origins": "모든 원점 숨기기"
+  },
+  "vi": {
+    "cmd.browser_hide_all_origins": "Ẩn tất cả gốc tọa độ"
+  },
+  "zh": {
+    "cmd.browser_hide_all_origins": "隐藏所有原点"
+  }
+}

@@ -1194,6 +1194,24 @@ fn component_and_occurrence_menus_cycle_shared_identification_color() {
 }
 
 #[test]
+fn origin_menu_hides_the_design_and_component_origins_together() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let folder = solidcraft_engine::origins::folder(&[part]);
+    h.app.run("browser.visibility", json!({"tree_folders":[folder],"visible":true})).unwrap();
+    h.app.set_origin_shown(true);
+    h.settle();
+    let before = h.app.session.visibility.clone();
+    h.step(&json!({"click":{"handle":"row:Origin"},"button":"right"})).unwrap();
+    h.step(&json!({"click":{"handle":"menu:browser.hide_all_origins"}})).unwrap();
+    assert!(!h.app.origin_shown() && h.app.session.folder_hidden(&folder));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.visibility, before);
+}
+
+#[test]
 fn pick_runs_an_item_of_the_open_menu() {
     let mut app = sample_app();
     app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;

@@ -264,6 +264,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
          back the view exactly as it was",
     ),
+    CommandSpec::new("browser.hide_all_origins", "Hide All Origins", crate::checked!("browser.hide_all_origins", hide_all_origins))
+        .icon("eye")
+        .contract(&TOGGLE_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params(
+        "(no parameters) hide the design's Origin folder and every component Origin folder, including those inside hidden placements, in one undo step. Each item keeps its own visibility. Construction geometry, sketches, joints and joint origins stay as they are",
+    ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
@@ -2064,6 +2071,26 @@ fn placement_paths(s: &Session, value: &Value, cmd: &str) -> Result<Vec<Vec<u64>
             Ok(path)
         })
         .collect()
+}
+
+/// Use the saved folder eyes, including paths a hidden parent keeps out of the view.
+/// The items inside each folder keep their own eyes for when the folder is shown again.
+fn hide_all_origins(s: &mut Session, _p: &Value) -> Result<Value> {
+    let v = &mut s.visibility;
+    let changed = usize::from(v.origin_hidden != Some(true)) + v.shown_component_origins.iter().collect::<HashSet<_>>().len();
+    v.origin_hidden = Some(true);
+    v.shown_component_origins.clear();
+    reply(
+        "browser.hide_all_origins",
+        BrowserVisibilityResult {
+            visible: false,
+            changed: Some(changed),
+            isolated: None,
+            hidden_by_folder: Vec::new(),
+            visibility: VisibilityState::from(&s.visibility),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// `browser.toggle_planes`: the origin planes and the construction planes, hidden when any shows.

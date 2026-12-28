@@ -72,6 +72,7 @@ browser.expand_all                the browser tree: order, groups and folding
 browser.expand_visible            the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
 browser.group                     the browser tree: order, groups and folding
+browser.hide_all_origins          visibility only: crates/engine/src/cmd/occurrence_tests.rs (hide_all_origins_*)
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests

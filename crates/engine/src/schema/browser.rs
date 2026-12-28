@@ -1167,8 +1167,8 @@ pub struct BrowserSwapParams {
     pub origin_shown: Option<bool>,
 }
 
-/// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
-/// parameters: an empty object.
+/// `browser.hide_all_origins`, `browser.show_all`, `browser.toggle_planes`, `browser.toggle_reference`
+/// and `browser.unisolate` take an empty object.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserToggleParams {}
