@@ -165,6 +165,29 @@ enum Shape {
     },
 }
 
+/// Yield the very same parameters in either direction. Reversing traversal must
+/// not reverse the arithmetic within an interval (rounding affects the chart).
+fn boundary_parameters(
+    breaks: &[f64],
+    per_break: usize,
+    forward: bool,
+) -> impl Iterator<Item = f64> + '_ {
+    let mut samples = breaks
+        .iter()
+        .zip(breaks.iter().skip(1))
+        .flat_map(move |(a, b)| {
+            (0..per_break).map(move |i| a + (b - a) * i as f64 / per_break as f64)
+        })
+        .chain(breaks.last().copied());
+    std::iter::from_fn(move || {
+        if forward {
+            samples.next()
+        } else {
+            samples.next_back()
+        }
+    })
+}
+
 impl Exact {
     /// `curve` kept as itself when it is a straight line in one piece or a circular arc, sampled
     /// `per_break` times a piece between `breaks` (in reverse unless `forward`), after `at` chords
@@ -208,33 +231,11 @@ impl Exact {
             ends: (Vec3::new(0., 0., 0.), Vec3::new(0., 0., 0.)),
             shape,
         };
-        let ts = e.params();
-        let (first, last) = (ts.first().copied(), ts.last().copied());
-        let (Some(first), Some(last)) = (first, last) else {
-            return None;
-        };
+        // Only the two ends are needed here, even for an arc with many samples.
+        let first = boundary_parameters(breaks, per_break, forward).next()?;
+        let last = boundary_parameters(breaks, per_break, !forward).next()?;
         e.ends = (curve.at(first), curve.at(last));
         Some(e)
-    }
-
-    /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a curve.
-    fn params(&self) -> Vec<f64> {
-        let mut ts = Vec::new();
-        for w in self.breaks.windows(2) {
-            let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
-                continue;
-            };
-            for i in 0..self.per_break {
-                ts.push(t0 + (t1 - t0) * i as f64 / self.per_break as f64);
-            }
-        }
-        if let Some(last) = self.breaks.last() {
-            ts.push(*last);
-        }
-        if !self.forward {
-            ts.reverse();
-        }
-        ts
     }
 
     /// Its chord: its first and last samples.
@@ -367,40 +368,40 @@ impl Exact {
 /// the same. A run whose points pass every three-point test but stray from its one segment, as a
 /// very flat curve could, keeps all its points.
 fn straighten(pts: &mut Vec<([f64; 2], bool)>, from: usize) {
-    let keep = from.min(pts.len());
-    let tail = pts.get(keep..).unwrap_or_default().to_vec();
-    pts.truncate(keep);
+    let mut i = from.min(pts.len());
+    let mut write = i;
     let tol =
         |a: [f64; 2], b: [f64; 2]| 1e-12 * (1. + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs());
     // Whether `m` lies on the segment `a`..`b`, within rounding.
     let on = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| point_segment(m, a, b) <= tol(a, b);
-    let mut i = 0;
-    let mut kept = Vec::new();
-    while let Some(start) = tail.get(i).copied() {
-        kept.push(start);
+    while let Some(start) = pts.get(i).copied() {
         let mut j = i + 1;
-        while let (Some(m), Some(next)) = (tail.get(j), tail.get(j + 1)) {
-            if !on(tail.get(j - 1).map_or(start.0, |p| p.0), m.0, next.0) {
+        while let (Some(m), Some(next)) = (pts.get(j), pts.get(j + 1)) {
+            if !on(pts.get(j - 1).map_or(start.0, |p| p.0), m.0, next.0) {
                 break;
             }
             j += 1;
         }
-        let Some(end) = tail.get(j).copied() else {
+        let Some(end) = pts.get(j).copied() else {
+            pts.copy_within(i..j, write);
+            write += 1;
             break;
         };
-        let straight = tail
+        let straight = pts
             .get(i + 1..j)
             .unwrap_or_default()
             .iter()
             .all(|m| on(start.0, m.0, end.0));
-        if straight {
-            i = j;
-        } else {
-            kept.extend(tail.get(i + 1..j).unwrap_or_default().iter().copied());
-            i = j;
+        // The run has been read in full. Compact it in place, never past
+        // the next unread point at j. That point starts the following run.
+        let stop = if straight { i + 1 } else { j };
+        if write < i {
+            pts.copy_within(i..stop, write);
         }
+        write += stop - i;
+        i = j;
     }
-    pts.extend(kept);
+    pts.truncate(write);
 }
 
 /// Boundary items (chords, and pieces of circular arcs) bucketed on a uniform grid over the
@@ -528,6 +529,8 @@ struct Index {
 
 /// Bits of an index entry that hold the shift: at most 17 shifts a direction, 289 in all.
 const SHIFT_BITS: u32 = 16;
+/// Furthest shift in either direction, in periods.
+const SHIFT_LIMIT: i64 = 8;
 
 /// An index entry: the segment whose first point is at `j`, under shift `s`.
 fn code(j: usize, s: usize) -> Option<u64> {
@@ -566,7 +569,9 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
             });
         let k0 = ((super::vec::at(r, k) - p - hi) / p).floor() as i64;
         let k1 = ((super::vec::at(r, k) + p - lo) / p).ceil() as i64;
-        (k0.max(-8)..=k1.min(8)).map(|i| i as f64 * p).collect()
+        (k0.max(-SHIFT_LIMIT)..=k1.min(SHIFT_LIMIT))
+            .map(|i| i as f64 * p)
+            .collect()
     };
     let v_shifts = shifts(1);
     let shifts: Vec<[f64; 2]> = shifts(0)
@@ -695,14 +700,35 @@ fn lift(x: f64, near: f64, p: Option<f64>) -> f64 {
     }
 }
 
-pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -> Trim {
+/// The chart and sampled bounds needed to decide whether the face can be classified.
+struct Boundary {
+    segs: Runs<[f64; 2]>,
+    period: [Option<f64>; 2],
+    inside: Option<[f64; 2]>,
+    lo: Vec3,
+    hi: Vec3,
+    unsupported: Option<&'static str>,
+}
+
+/// Only a caller that will measure distances to the boundary needs these.
+#[derive(Default)]
+struct Margins {
+    chords: Vec<(Vec3, Vec3)>,
+    exact: Vec<Exact>,
+    chord_error: f64,
+}
+
+fn sample_boundary(
+    face: &Face,
+    edges: &[C3],
+    surface: &S3,
+    per_break: usize,
+    mut margins: Option<&mut Margins>,
+) -> Boundary {
     let period = surface.periods();
     let mut segs = Runs::new();
     // Per chart point: whether it was sampled on a seam (the segment it ends inherits it).
     let mut seam = Vec::new();
-    let mut chords = Vec::new();
-    let mut exact: Vec<Exact> = Vec::new();
-    let mut chord_error = 0f64;
     let (mut lo, mut hi) = (
         Vec3::new(f64::MAX, f64::MAX, f64::MAX),
         Vec3::new(f64::MIN, f64::MIN, f64::MIN),
@@ -728,42 +754,32 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
                 continue;
             };
             let is_seam = counts.get(&u.edge).copied().unwrap_or(0) > 1;
-            let mut ts = Vec::new();
             let b = c.breaks();
-            for w in b.windows(2) {
-                let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
-                    continue;
-                };
-                for i in 0..per_break {
-                    ts.push(t0 + (t1 - t0) * i as f64 / per_break as f64);
-                }
-            }
-            if let Some(last) = b.last() {
-                ts.push(*last);
-            }
-            if !u.forward {
-                ts.reverse();
-            }
             // A line or a circular arc is kept as itself ([`Exact`]); another curve keeps every chord.
-            let kept = Exact::of(chords.len(), c, &b, per_break, u.forward);
-            let is_exact = kept.is_some();
-            exact.extend(kept);
+            let is_exact = margins.as_deref_mut().is_some_and(|m| {
+                let kept = Exact::of(m.chords.len(), c, &b, per_break, u.forward);
+                let is_exact = kept.is_some();
+                m.exact.extend(kept);
+                is_exact
+            });
             let from = pts.len();
             let mut prev3: Option<(f64, Vec3)> = None;
-            for t in ts {
+            for t in boundary_parameters(&b, per_break, u.forward) {
                 let p = c.at(t);
                 lo = lo.min(p);
                 hi = hi.max(p);
-                if let Some((tp, q)) = prev3 {
-                    // An edge kept as itself keeps no chords, but the margin near the boundary
-                    // stays what its samples make it, as callers count on it.
-                    if !is_exact {
-                        chords.push((q, p));
+                if let Some(margins) = margins.as_deref_mut() {
+                    if let Some((tp, q)) = prev3 {
+                        // An edge kept as itself keeps no chords, but the margin near the boundary
+                        // stays what its samples make it, as callers count on it.
+                        if !is_exact {
+                            margins.chords.push((q, p));
+                        }
+                        let m = c.at(0.5 * (t + tp));
+                        margins.chord_error = margins.chord_error.max(m.dist_to_segment(q, p));
                     }
-                    let m = c.at(0.5 * (t + tp));
-                    chord_error = chord_error.max(m.dist_to_segment(q, p));
+                    prev3 = Some((t, p));
                 }
-                prev3 = Some((t, p));
                 let Some(mut uv) = surface.inverse(p, hint) else {
                     unsupported = Some("boundary point off its surface");
                     continue;
@@ -848,11 +864,12 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             let n = [-(b[1] - a[1]) / l * sigma, (b[0] - a[0]) / l * sigma];
             // Stay well inside: a quarter of the distance to any other boundary piece.
             let mut room = l;
+            let offsets = shifts(period);
             for (j, c, e) in segs.segments() {
                 if Some(j) == best {
                     continue;
                 }
-                for (dx, dy) in shifts(period) {
+                for &(dx, dy) in &offsets {
                     let (c2, e2) = ([c[0] + dx, c[1] + dy], [e[0] + dx, e[1] + dy]);
                     room = room.min(point_segment(m, c2, e2));
                 }
@@ -886,7 +903,51 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             unsupported = unsupported.or(Some("no room for an inside reference point"));
         }
     }
-    drop(seam);
+    Boundary {
+        segs,
+        period,
+        inside,
+        lo,
+        hi,
+        unsupported,
+    }
+}
+
+/// The same sampled bounds as [`build`] for a supported trim, without its distance data or index.
+pub(super) fn supported_bounds(
+    face: &Face,
+    edges: &[C3],
+    surface: &S3,
+    per_break: usize,
+) -> Option<(Vec3, Vec3)> {
+    let boundary = sample_boundary(face, edges, surface, per_break, None);
+    if boundary.unsupported.is_some() {
+        return None;
+    }
+    if boundary.inside.is_some() {
+        // `index` can fail only in `code`. A segment starts before the end of the point
+        // array, and each of the two shift ranges includes at most 2 * SHIFT_LIMIT + 1 terms.
+        const N: usize = (2 * SHIFT_LIMIT + 1) as usize;
+        code(boundary.segs.points.len(), N * N - 1)?;
+    }
+    Some((boundary.lo, boundary.hi))
+}
+
+pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -> Trim {
+    let mut margins = Margins::default();
+    let Boundary {
+        mut segs,
+        period,
+        inside,
+        lo,
+        hi,
+        mut unsupported,
+    } = sample_boundary(face, edges, surface, per_break, Some(&mut margins));
+    let Margins {
+        chords,
+        exact,
+        chord_error,
+    } = margins;
     let index = match inside.map(|r| index(&segs, period, r)) {
         Some(None) => {
             unsupported = unsupported.or(Some("boundary too long to index"));
@@ -993,11 +1054,11 @@ impl Trim {
         let mut exact = self.exact.iter().peekable();
         for i in 0..=self.chords.len() {
             while let Some(e) = exact.next_if(|e| e.at == i) {
-                let ts = e.params();
+                let chords = e.breaks.len().saturating_sub(1).saturating_mul(e.per_break);
                 out.extend(
-                    ts.iter()
-                        .take(ts.len().saturating_sub(1))
-                        .map(|t| e.curve.at(*t)),
+                    boundary_parameters(&e.breaks, e.per_break, e.forward)
+                        .take(chords)
+                        .map(|t| e.curve.at(t)),
                 );
             }
             if let Some((q, _)) = self.chords.get(i) {
@@ -1126,7 +1187,7 @@ impl Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten, Exact, Runs};
+    use super::{boundary_parameters, index, straighten, Exact, Runs};
     use crate::hlr::curve::C3;
     use crate::math::Vec3;
 
@@ -1151,6 +1212,33 @@ mod tests {
 
     /// A run straight in the chart is its two ends; a curved one, and one whose points each lie on
     /// the line through their neighbours but not on the run's one segment, keep every point.
+    #[test]
+    fn reversed_boundary_samples_reuse_the_forward_rounding_and_endpoints() {
+        let knots = [-4.75, 0.125, 0.125, 2.875];
+        let forward: Vec<_> = boundary_parameters(&knots, 3, true)
+            .map(f64::to_bits)
+            .collect();
+        let backward: Vec<_> = boundary_parameters(&knots, 3, false)
+            .map(f64::to_bits)
+            .collect();
+        assert_eq!(forward.len(), 10);
+        assert_eq!(backward, forward.iter().rev().copied().collect::<Vec<_>>());
+        assert_eq!(boundary_parameters(&[], 3, false).next(), None);
+        assert_eq!(boundary_parameters(&[2.], 3, false).next(), Some(2.));
+        let mut pts = vec![
+            ([-1., 0.], true),
+            ([0., 0.], false),
+            ([1., 0.], true),
+            ([2., 0.], false),
+            ([2., 1.], true),
+            ([2., 2.], false),
+            ([1., 3.], true),
+        ];
+        let expected = vec![pts[0], pts[1], pts[3], pts[5], pts[6]];
+        straighten(&mut pts, 1);
+        assert_eq!(pts, expected);
+    }
+
     #[test]
     fn a_run_straight_in_the_chart_is_one_segment() {
         let run = |f: &dyn Fn(f64) -> [f64; 2]| -> Vec<([f64; 2], bool)> {

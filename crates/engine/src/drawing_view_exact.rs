@@ -586,7 +586,7 @@ pub(super) fn lines(
                 })
                 .as_slice()
         };
-        if drawn.iter().any(Result::is_err) {
+        if drawn.iter().any(Result::is_err) && drawn.iter().any(Result::is_ok) {
             in_front(&reference, request.reference_hides_model, boxes(), &mut drawn);
         }
         let mut exact = Exact {
@@ -601,6 +601,9 @@ pub(super) fn lines(
             projection_ms: 0.0,
             occlusion_ms: 0.0,
         };
+        if exact.drawn.iter().all(Result::is_err) {
+            return Ok(exact);
+        }
         // `hlr` measures x and y from the world origin, the view's plane from the basis's origin.
         let Some(shift) = Similarity2::new(1.0, 0.0, Vec2::new(-basis.origin.dot(basis.x), -basis.origin.dot(basis.y))) else {
             refuse(&mut exact, |_| true);
@@ -1033,14 +1036,9 @@ fn prepare(
     let firsts: Vec<(usize, &Placed)> = placed.iter().enumerate().filter(|(_, item)| item.first).collect();
     let index_of = |i: usize| shown.bodies.get(i).map(|b| (b.index, hides));
     let ready = |i| index_of(i).and_then(|index| prepared.bodies.get(&index)).filter(|body| !matches!(body, Ok(Group { def: None, .. })));
-    // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
-    // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::every_core(), |(i, item)| {
-        if cancel() {
-            return None;
-        }
+    let classify = |(i, item): &(usize, &Placed)| {
         if let Some(body) = ready(*i) {
-            return Some(GroupInput::Known(body.clone()));
+            return GroupInput::Known(body.clone());
         }
         let (drawn, tangent) = match index_of(*i).and_then(|index| prepared.bodies.get(&index)) {
             Some(Ok(group)) => (group.drawn.clone(), group.tangent.clone()),
@@ -1057,60 +1055,157 @@ fn prepare(
                 (Arc::from(drawn), Arc::from(tangent))
             }
         };
-        Some(GroupInput::Edges { drawn, tangent })
-    });
-    let mut classified = Vec::with_capacity(firsts.len());
-    for result in results {
-        match result {
-            Some(None) => return None,
-            result => classified.push(result.flatten()),
+        GroupInput::Edges { drawn, tangent }
+    };
+    // With no reference parts, the model call charges every eligible placement, including
+    // occluders. Try repeated bodies first on a large cold view. The raw edge count only
+    // schedules work. A refusal requires confirmed eligible edges.
+    let cold = placed.len() >= 512
+        && prepared.bodies.is_empty()
+        && prepared.found.is_empty()
+        && shown.bodies.len() == placed.len()
+        && !shown.bodies.iter().any(|b| b.reference)
+        && firsts.iter().enumerate().all(|(g, (_, item))| item.group == g);
+    let mut copies = Vec::new();
+    if cold {
+        copies.resize(firsts.len(), 0usize);
+        for item in placed {
+            if let Some(n) = copies.get_mut(item.group) {
+                *n += 1;
+            }
         }
     }
-    // The classified bodies still to prepare, in order (`None` for a mesh body),
-    // with the section's edges and the tangent edges left out.
-    let wanted: Vec<_> = firsts
-        .iter()
-        .zip(&classified)
-        .filter_map(|((i, item), entry)| {
-            let GroupInput::Edges { drawn, tangent } = entry.as_ref()? else { return None };
-            let omit = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index));
-            let left_out = if hides {
-                tangent.iter().zip(drawn.iter()).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect()
-            } else {
-                Vec::new()
-            };
-            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
-        })
-        .collect();
-    // The bodies with the most faces start first: one large body prepared last would keep the
-    // view waiting on it alone while the other workers have finished.
-    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
-    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
-    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
-        // A body not started by the time of a cancel is not prepared at all: the workers take
-        // every queued body, and preparing one reads and copies it before the kernel looks.
+    let potential = copies.iter().zip(&firsts).fold(0usize, |sum, (n, (_, item))| sum.saturating_add(n.saturating_mul(item.body.body.edge_count())));
+    let lazy = potential > opts.max_tracks;
+    // Normally classify display edges on the mesh workers before preparing the largest
+    // bodies first. Defer that work too when the scene may be refused.
+    let inputs: Vec<std::sync::OnceLock<GroupInput>> = (0..firsts.len()).map(|_| Default::default()).collect();
+    if !lazy {
+        let jobs: Vec<_> = firsts.iter().zip(&inputs).collect();
+        let _ = solidcraft_kernel::map_on_threads(&jobs, mesh_lines::every_core(), |(body, slot)| {
+            if !cancel() {
+                let _ = slot.set(classify(body));
+            }
+        });
         if cancel() {
             return None;
         }
-        let made = prepare_body(*body, opts, cancel, *omit, left_out);
-        // Only a finished body moves the count; a cancelled one is told by the next check.
-        if made.is_some() {
-            done();
-        }
-        made
-    });
-    // Back in the bodies' order.
-    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
-    for (k, result) in order.into_iter().zip(in_order) {
-        if let Some(slot) = made.get_mut(k) {
-            *slot = result;
-        }
     }
-    let mut made = made.into_iter();
+    let mut order: Vec<_> =
+        inputs.iter().enumerate().filter(|(_, slot)| lazy || matches!(slot.get(), Some(GroupInput::Edges { .. }))).map(|(i, _)| i).collect();
+    order.sort_by_cached_key(|&k| {
+        let body = &firsts[k].1.body.body;
+        std::cmp::Reverse(if lazy { (copies[k], body.edge_count()) } else { (0, if body.is_mesh() { 0 } else { body.face_count() }) })
+    });
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let tracks = AtomicUsize::new(0);
+    let stop = || cancel() || (lazy && tracks.load(Relaxed) > opts.max_tracks);
+    let refusal = || firsts.iter().map(|(_, p)| Err(if p.body.body.is_mesh() { Fallback::MeshBody } else { Fallback::Refused })).collect();
+    let omitted = |i: usize| shown.bodies.get(i).and_then(|b| shown.section_edges.get(&b.index));
+    let credit = |k: usize, (edges, seams, tangents): (usize, usize, usize), drawn: usize, left_out: usize| {
+        if edges != drawn {
+            return;
+        }
+        // Debit every restricted edge in full, even when two debits overlap.
+        let restricted = omitted(firsts[k].0).map_or(0, |s| s.omitted.len().saturating_add(s.partial.len()));
+        let lower = edges
+            .saturating_sub(seams)
+            .saturating_sub(if opts.tangent_edges { 0 } else { tangents })
+            .saturating_sub(left_out)
+            .saturating_sub(restricted);
+        tracks.update(Relaxed, Relaxed, |n| n.saturating_add(lower.saturating_mul(copies[k])));
+    };
+    // The raw count chooses a schedule, never the outcome. Far over the budget,
+    // check eligible edges without constructing any drawable definitions. Near
+    // the limit keep the one pass so an exact view pays for its boundaries once.
+    let probe = lazy && potential > opts.max_tracks.saturating_mul(2);
+    if probe {
+        let workers = if firsts.len() == placed.len() { hlr_workers().min(mesh_lines::WORKERS) } else { hlr_workers() };
+        let _span = solidcraft_profile::span("drawing", "check_track_budget");
+        // Without repeats, try the bodies with fewer display samples per edge
+        // first. This is only a cost hint from a mesh the view already has.
+        // Keep the edge-count order for ties and for an inconclusive probe.
+        let mut cheap_first;
+        let jobs = if firsts.len() == placed.len() {
+            cheap_first = order.clone();
+            cheap_first.sort_by_cached_key(|&k| {
+                let body = firsts[k].1.body;
+                let score = body.cached_mesh().map_or(0, |mesh| {
+                    let points = mesh.edges.iter().fold(0usize, |n, line| n.saturating_add(line.len()));
+                    body.body.edge_count().saturating_mul(1 << 16) / points.max(1)
+                });
+                std::cmp::Reverse(score)
+            });
+            &cheap_first
+        } else {
+            &order
+        };
+        let checked = solidcraft_kernel::map_on_threads(jobs, workers, |&k| {
+            let body = &firsts[k].1.body.body;
+            if stop() || body.is_mesh() {
+                return false;
+            }
+            let Ok(Some(counts)) = hlr::body_track_counts(body, opts, &stop) else { return false };
+            if stop() {
+                return false;
+            }
+            let GroupInput::Edges { drawn, tangent } = inputs[k].get_or_init(|| classify(&firsts[k])) else { return false };
+            let hidden = if hides { tangent.iter().zip(drawn.iter()).filter(|(t, d)| **t && !**d).count() } else { 0 };
+            credit(k, counts, drawn.len(), hidden);
+            true
+        });
+        if cancel() {
+            return None;
+        }
+        if solidcraft_profile::enabled() {
+            let n = checked.iter().filter(|r| **r == Some(true)).count();
+            crate::note!("drawing track budget: groups={} checked={} lower={} limit={}", firsts.len(), n, tracks.load(Relaxed), opts.max_tracks);
+        }
+        if tracks.load(Relaxed) > opts.max_tracks {
+            return Some(refusal());
+        }
+        // Inconclusive probes never become cached failures. The ordinary pass
+        // reuses classified edges and is the only pass to count completed bodies.
+    }
+    let work = solidcraft_kernel::map_on_threads(&order, hlr_workers(), |&k| {
+        if stop() {
+            return None;
+        }
+        let (i, item) = firsts[k];
+        let GroupInput::Edges { drawn, tangent } = inputs[k].get_or_init(|| classify(&firsts[k])) else { return None };
+        if stop() {
+            return None;
+        }
+        let omit = omitted(i);
+        let left_out: Vec<_> =
+            if hides { tangent.iter().zip(drawn.iter()).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect() } else { Vec::new() };
+        let body = (!item.body.body.is_mesh()).then_some(&item.body.body);
+        let made = prepare_body(body, opts, &stop, omit, &left_out)?;
+        if lazy
+            && !probe
+            && let Made::Def(def) = &made
+        {
+            let r = &def.report;
+            credit(k, (r.edges, r.seam_edges, r.tangent_edges), drawn.len(), left_out.len());
+        }
+        done();
+        Some(made)
+    });
+    if cancel() {
+        return None;
+    }
+    if tracks.load(Relaxed) > opts.max_tracks {
+        return Some(refusal());
+    }
+    let mut made: Vec<_> = (0..firsts.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(work) {
+        made[k] = result;
+    }
+    let classified = inputs.into_iter().map(std::sync::OnceLock::into_inner);
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
-    for ((i, _), entry) in firsts.into_iter().zip(classified) {
+    for (((i, _), entry), result) in firsts.into_iter().zip(classified).zip(made) {
         let (drawn, tangent) = match entry {
             Some(GroupInput::Known(known)) => {
                 groups.push(known);
@@ -1123,7 +1218,7 @@ fn prepare(
                 continue;
             }
         };
-        let group = match made.next().flatten() {
+        let group = match result {
             Some(Some(Made::Def(def))) if def.report.edges == drawn.len() => {
                 // Nothing draws from them now ([`lines`]).
                 let Some(defs) = Arc::get_mut(&mut prepared.defs) else {
@@ -1400,6 +1495,85 @@ mod tests {
         // A segment holds two points at least.
         let at_least = size_of::<hlr::Line>() + 2 * size_of::<hlr::Piece>() + geometry * 2 * size_of::<[f64; 2]>();
         assert!(found_bytes(&drawing) >= at_least, "{} against {at_least}", found_bytes(&drawing));
+    }
+
+    #[test]
+    fn track_counts_avoid_all_definitions_only_on_proven_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 20, "width": 9, "height": 7, "body_name": "Block"})).unwrap();
+        let mut shown = crate::drawing_view::shown(&s).unwrap();
+        let one = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let placed: Vec<_> = (0..512).map(|group| Placed { body: one[0].body, first: true, group, transform: one[0].transform }).collect();
+        shown.bodies.resize(placed.len(), shown.bodies[0].clone());
+        // The raw count suggests a refusal, but only three edges survive on each box.
+        shown.section_edges.entry(shown.bodies[0].index).or_default().omitted.extend(0..9);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let classified = AtomicUsize::new(0);
+        let reported = AtomicUsize::new(0);
+        let edges = |item: &Placed| {
+            classified.fetch_add(1, Relaxed);
+            mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask)
+        };
+        let done = || {
+            reported.fetch_add(1, Relaxed);
+        };
+        let run = |max_tracks, cancel: &(dyn Fn() -> bool + Sync), kept: &mut Bodies| {
+            classified.store(0, Relaxed);
+            reported.store(0, Relaxed);
+            let opts = hlr::Options { trim_samples: 4, max_tracks, ..options() };
+            prepare(&placed, &shown, &opts, true, &edges, cancel, &done, kept)
+        };
+        let limit = placed.len() * 3;
+        let mut kept = Bodies::default();
+        assert!(run(limit, &|| classified.load(Relaxed) >= placed.len(), &mut kept).is_none());
+        assert!(kept.defs.is_empty() && kept.bodies.is_empty());
+        assert!(run(limit - 1, &|| false, &mut kept).unwrap().iter().all(|g| matches!(g, Err(Fallback::Refused))));
+        assert!(kept.defs.is_empty() && kept.bodies.is_empty());
+        assert_eq!(reported.load(Relaxed), 0);
+        for max_tracks in [limit, limit + 1, usize::MAX] {
+            let mut kept = Bodies::default();
+            let groups = run(max_tracks, &|| false, &mut kept).unwrap();
+            assert_eq!((classified.load(Relaxed), reported.load(Relaxed)), (placed.len(), placed.len()));
+            assert_eq!((groups.len(), kept.defs.len()), (placed.len(), placed.len()));
+            for (i, g) in groups.iter().enumerate() {
+                let group = g.as_ref().unwrap();
+                assert_eq!(group.def, Some(i));
+                assert_eq!(group.drawn.iter().filter(|&&d| d).count(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proved_scene_refusal_is_never_kept_as_a_body_failure() {
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 20, "width": 9, "height": 7, "body_name": "Block"})).unwrap();
+        let mut shown = crate::drawing_view::shown(&s).unwrap();
+        let one = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let placed: Vec<_> = (0..512).map(|i| Placed { body: one[0].body, first: i == 0, group: 0, transform: one[0].transform }).collect();
+        shown.bodies.resize(512, shown.bodies[0].clone());
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let mut kept = Bodies::default();
+        let run = |set: &ShownSet, max_tracks, kept: &mut Bodies| {
+            prepare(&placed, set, &hlr::Options { max_tracks, ..options() }, true, &edges, &|| false, &|| {}, kept).unwrap()
+        };
+        assert!(matches!(run(&shown, 512 * 12 - 1, &mut kept).as_slice(), [Err(Fallback::Refused)]));
+        assert!(kept.defs.is_empty() && kept.bodies.is_empty());
+        assert!(run(&shown, 512 * 12, &mut kept)[0].is_ok());
+        assert!(run(&shown, 1, &mut kept)[0].is_ok());
+        let mut kept = Bodies::default();
+        shown.bodies[1].reference = true;
+        assert!(run(&shown, 1, &mut kept)[0].is_ok());
+        shown.bodies[1].reference = false;
+        let mut kept = Bodies::default();
+        shown.section_edges.entry(shown.bodies[0].index).or_default().omitted.insert(0);
+        assert!(matches!(run(&shown, 512 * 11 - 1, &mut kept).as_slice(), [Err(Fallback::Refused)]));
+        assert!(run(&shown, 512 * 11, &mut kept)[0].is_ok());
+        let mut kept = Bodies::default();
+        let tiny = hlr::Options { max_tracks: 1, ..options() };
+        assert!(prepare(&placed, &shown, &tiny, true, &edges, &|| true, &|| {}, &mut kept).is_none());
+        assert!(kept.defs.is_empty() && kept.bodies.is_empty());
     }
 
     /// A prepare cancelled before its body is whole keeps nothing, so the next view prepares the body

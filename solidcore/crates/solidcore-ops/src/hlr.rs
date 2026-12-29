@@ -352,6 +352,20 @@ pub fn prepare_unless_freeform(
     k::prepare_unless_freeform(&kernel_body(b, cancel)?, opts, cancel)
 }
 
+/// Edge, seam and tangent counts for the scene budget, only for bodies
+/// without freeform faces or unsupported trims.
+///
+/// # Errors
+/// As for preparing the body, including cancellation.
+pub fn track_counts(
+    b: &Brep,
+    opts: &Options,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<(usize, usize, usize)>, HlrError> {
+    crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
+    k::track_counts(&kernel_body(b, cancel)?, opts, cancel)
+}
+
 /// The hidden-line drawing of the scene `scene` of the bodies `defs` in `view`, on the calling
 /// thread ([`k::hidden_lines`]).
 ///

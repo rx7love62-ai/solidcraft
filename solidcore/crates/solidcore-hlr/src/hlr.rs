@@ -460,14 +460,31 @@ fn seam_is_a_crease(s: &S3, c: &C3) -> bool {
     })
 }
 
-/// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
-/// freeform.
-fn prepare_until(
+/// The record geometry needed to check a body. Only a drawing needs edge
+/// descriptors and the lists of faces on the same surface.
+struct Plan {
+    moved: Brep,
+    offset: Vec3,
+    local_curves: Vec<C3>,
+    edges: Vec<EdgeData>,
+    surfaces: Vec<(S3, Analytic)>,
+    groups: Vec<Vec<usize>>,
+    closed: bool,
+    report: PrepareReport,
+}
+
+enum Need {
+    Draw,
+    NoFreeform,
+    Counts,
+}
+
+fn plan(
     b: &Brep,
     opts: &Options,
     cancel: &dyn Fn() -> bool,
-    stop_at_freeform: bool,
-) -> Result<Option<Prepared>, HlrError> {
+    need: Need,
+) -> Result<Option<Plan>, HlrError> {
     if !(1..=MAX_TRIM_SAMPLES).contains(&opts.trim_samples) {
         return Err(HlrError::Invalid("trim samples"));
     }
@@ -481,38 +498,41 @@ fn prepare_until(
     let moved = shifted(b, offset);
     let b = &moved;
     let mut edges = Vec::new();
-    let mut faces = Vec::new();
+    let counts = matches!(need, Need::Counts);
     let mut report = PrepareReport::default();
-    let mut curves = Vec::new();
+    let mut local_curves = Vec::new();
+    let mut accuracy = Vec::new();
     for (ei, e) in b.edges.iter().enumerate() {
         if ei % 256 == 0 && cancel() {
             return Err(HlrError::Cancelled);
         }
         let (c, acc) = C3::of_edge(e)?;
-        let record = match &e.curve {
-            crate::eval::Curve::Line { .. } => "line",
-            crate::eval::Curve::Circle { .. } => "circle_arc",
-            crate::eval::Curve::Ellipse { .. } => "ellipse_arc",
-            crate::eval::Curve::Polyline { .. } => "polyline",
-            crate::eval::Curve::Spline { .. } => "spline",
-            crate::eval::Curve::RationalSpline { .. } => "rational_spline",
-            // Only one with a spline to follow gets here: what was an `intersection` record.
-            crate::eval::Curve::SurfaceIntersection { .. } => "intersection",
-        };
-        let shape = if matches!(c, C3::Line { .. }) {
-            "line"
-        } else if as_circle(&c, 1e-9).is_some() {
-            "circle"
-        } else {
-            "other"
-        };
-        *report
-            .curves
-            .entry(format!("{record}/{shape}"))
-            .or_insert(0) += 1;
-        curves.push((c, acc));
+        if !counts {
+            let record = match &e.curve {
+                crate::eval::Curve::Line { .. } => "line",
+                crate::eval::Curve::Circle { .. } => "circle_arc",
+                crate::eval::Curve::Ellipse { .. } => "ellipse_arc",
+                crate::eval::Curve::Polyline { .. } => "polyline",
+                crate::eval::Curve::Spline { .. } => "spline",
+                crate::eval::Curve::RationalSpline { .. } => "rational_spline",
+                // Only one with a spline to follow gets here: what was an `intersection` record.
+                crate::eval::Curve::SurfaceIntersection { .. } => "intersection",
+            };
+            let shape = if matches!(c, C3::Line { .. }) {
+                "line"
+            } else if as_circle(&c, 1e-9).is_some() {
+                "circle"
+            } else {
+                "other"
+            };
+            *report
+                .curves
+                .entry(format!("{record}/{shape}"))
+                .or_insert(0) += 1;
+            accuracy.push(acc);
+        }
+        local_curves.push(c);
     }
-    let local_curves: Vec<C3> = curves.iter().map(|(c, _)| c.clone()).collect();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); b.edges.len()];
     let mut surfaces = Vec::new();
     // Faces and edges by their numbers in the record. Validation puts every face in a shell; its
@@ -534,6 +554,9 @@ fn prepare_until(
                 surface.analytic(1e-9)
             }
         };
+        if counts && matches!(analytic, Analytic::Other) {
+            return Ok(None);
+        }
         // Trim and intersect recognised spline surfaces in their own analytic chart.
         if matches!(surface, S3::Nurbs(_)) {
             let axis = match analytic {
@@ -584,10 +607,12 @@ fn prepare_until(
                 }
             }
         }
-        *report
-            .surfaces
-            .entry(analytic_name(&analytic).to_string())
-            .or_insert(0) += 1;
+        if !counts {
+            *report
+                .surfaces
+                .entry(analytic_name(&analytic).to_string())
+                .or_insert(0) += 1;
+        }
         for u in trim::uses(f) {
             if let Some(list) = users.get_mut(u.edge as usize) {
                 list.push(fi);
@@ -598,8 +623,9 @@ fn prepare_until(
         }
         surfaces.push((surface, analytic));
     }
-    for (ei, (c, acc)) in curves.into_iter().enumerate() {
-        let list = users.get(ei).cloned().unwrap_or_default();
+    let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
+    let mut accuracy = accuracy.into_iter();
+    for (c, list) in local_curves.iter().zip(users) {
         let mut distinct = list.clone();
         distinct.sort_unstable();
         distinct.dedup();
@@ -610,7 +636,7 @@ fn prepare_until(
             let creased = distinct
                 .first()
                 .and_then(|f| surfaces.get(*f))
-                .is_some_and(|(s, _): &(S3, Analytic)| seam_is_a_crease(s, &c));
+                .is_some_and(|(s, _): &(S3, Analytic)| seam_is_a_crease(s, c));
             if creased {
                 EdgeKind::Sharp
             } else {
@@ -651,13 +677,15 @@ fn prepare_until(
             EdgeKind::Seam => report.seam_edges += 1,
             EdgeKind::Sharp => {}
         }
-        edges.push(EdgeData {
-            curve: c,
-            acc,
-            faces: list,
-            kind,
-            ranges: None,
-        });
+        if let Some(acc) = accuracy.next() {
+            edges.push(EdgeData {
+                curve: c.clone(),
+                acc,
+                faces: list,
+                kind,
+                ranges: None,
+            });
+        }
     }
     // Faces on one quadric or torus. Only surfaces of one kind whose size (radius, half angle,
     // major radius) agrees to the tolerance can match, so each face is compared with the faces
@@ -682,7 +710,7 @@ fn prepare_until(
         if i % 256 == 0 && cancel() {
             return Err(HlrError::Cancelled);
         }
-        let mut group = vec![i];
+        let mut group = if counts { Vec::new() } else { vec![i] };
         if let Some((kind, v)) = size(analytic) {
             // Wider than any match allows: same_analytic takes sizes within 1e-9 of the size
             // (relative for lengths, absolute for the half angle).
@@ -701,7 +729,8 @@ fn prepare_until(
                 if compared % 65536 == 0 && cancel() {
                     return Err(HlrError::Cancelled);
                 }
-                if *j != i
+                if !counts
+                    && *j != i
                     && analytics
                         .get(*j)
                         .is_some_and(|b| same_analytic(analytic, b, 1e-9))
@@ -710,13 +739,119 @@ fn prepare_until(
                 }
             }
         }
-        group.sort_unstable();
-        groups.push(group);
+        if !counts {
+            group.sort_unstable();
+            groups.push(group);
+        }
     }
-    if stop_at_freeform && !report.freeform_faces.is_empty() {
+    if matches!(need, Need::NoFreeform) && !report.freeform_faces.is_empty() {
         return Ok(None);
     }
-    let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
+    Ok(Some(Plan {
+        moved,
+        offset,
+        local_curves,
+        edges,
+        surfaces,
+        groups,
+        closed,
+        report,
+    }))
+}
+
+fn face_bounds(surface: &S3, offset: Vec3, mut lo: Vec3, mut hi: Vec3) -> (Vec3, Vec3) {
+    // Curved faces can bulge past their boundary: bound them by the whole surface's
+    // guaranteed box (spline hull, turned profile), clipped to nothing tighter.
+    if !matches!(surface, S3::Plane { .. }) {
+        if let Some((blo, bhi)) = surface.bound() {
+            lo = lo.min(blo);
+            hi = hi.max(bhi);
+        }
+    }
+    // Every face is padded, planes too: a plane record and its edges may disagree by
+    // rounding, and a box flat along the normal would cull the plane's own hit. Rounding
+    // grows with where the body was modelled (its offset), not with the face's size.
+    let pad =
+        (hi - lo).len() * 1e-6 + 1e-12 * offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
+    lo -= Vec3::new(pad, pad, pad);
+    hi += Vec3::new(pad, pad, pad);
+    (lo, hi)
+}
+
+/// The edge, seam and tangent counts for a body with no freeform faces or
+/// unsupported trims. None gives no evidence towards a scene's edge budget.
+/// Check the same boundaries and padded box as a drawing, without creating
+/// drawable faces, visibility indexes or a prepared body.
+///
+/// # Errors
+/// Invalid records, limits and cancellation as in preparation.
+pub fn track_counts(
+    b: &Brep,
+    opts: &Options,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<(usize, usize, usize)>, HlrError> {
+    if cancel() {
+        return Err(HlrError::Cancelled);
+    }
+    let Some(p) = plan(b, opts, cancel, Need::Counts)? else {
+        return Ok(None);
+    };
+    let mut lo = Vec3::new(f64::MAX, f64::MAX, f64::MAX);
+    let mut hi = Vec3::new(f64::MIN, f64::MIN, f64::MIN);
+    for (f, (surface, _)) in p.moved.faces.iter().zip(&p.surfaces) {
+        if cancel() {
+            return Err(HlrError::Cancelled);
+        }
+        let Some((a, b)) = trim::supported_bounds(f, &p.local_curves, surface, opts.trim_samples)
+        else {
+            return Ok(None);
+        };
+        let (a, b) = face_bounds(surface, p.offset, a, b);
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    if p.moved.faces.is_empty() || !lo.is_finite() || !hi.is_finite() {
+        return Err(HlrError::Invalid("empty or unbounded body"));
+    }
+    Ok(Some((
+        p.local_curves.len(),
+        p.report.seam_edges,
+        p.report.tangent_edges,
+    )))
+}
+
+/// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
+/// freeform.
+fn prepare_until(
+    b: &Brep,
+    opts: &Options,
+    cancel: &dyn Fn() -> bool,
+    stop_at_freeform: bool,
+) -> Result<Option<Prepared>, HlrError> {
+    let Some(Plan {
+        moved,
+        offset,
+        local_curves,
+        edges,
+        surfaces,
+        groups,
+        closed,
+        mut report,
+    }) = plan(
+        b,
+        opts,
+        cancel,
+        if stop_at_freeform {
+            Need::NoFreeform
+        } else {
+            Need::Draw
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let b = &moved;
+    let mut faces = Vec::new();
     let shapes = surfaces.into_iter().zip(groups);
     for (fi, (f, ((surface, analytic), group))) in b.faces.iter().zip(shapes).enumerate() {
         if cancel() {
@@ -727,22 +862,7 @@ fn prepare_until(
             report.unsupported_trims.push((fi, why.to_string()));
         }
         report.max_trim_chord = report.max_trim_chord.max(trim.chord_error);
-        let (mut lo, mut hi) = (trim.lo, trim.hi);
-        // Curved faces can bulge past their boundary: bound them by the whole surface's
-        // guaranteed box (spline hull, turned profile), clipped to nothing tighter.
-        if !matches!(surface, S3::Plane { .. }) {
-            if let Some((blo, bhi)) = surface.bound() {
-                lo = lo.min(blo);
-                hi = hi.max(bhi);
-            }
-        }
-        // Every face is padded, planes too: a plane record and its edges may disagree by
-        // rounding, and a box flat along the normal would cull the plane's own hit. Rounding
-        // grows with where the body was modelled (its offset), not with the face's size.
-        let pad =
-            (hi - lo).len() * 1e-6 + 1e-12 * offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
-        lo -= Vec3::new(pad, pad, pad);
-        hi += Vec3::new(pad, pad, pad);
+        let (lo, hi) = face_bounds(&surface, offset, trim.lo, trim.hi);
         let freeform = matches!(analytic, Analytic::Other);
         faces.push(FaceData {
             surface,

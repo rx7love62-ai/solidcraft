@@ -7392,6 +7392,101 @@ fn a_body_with_a_freeform_face_is_found_before_its_faces_are_trimmed() {
 }
 
 #[test]
+fn track_counts_match_preparation_for_sharp_edges_seams_and_tangencies() {
+    // Replace the cylinder's bottom disc with a hemisphere. Its equator is tangent
+    // to the wall, the top rim is sharp and the side still has its own seam.
+    let mut capped = cylinder(2., 5.);
+    capped.shells[0].faces[1] = sphere(2.).shells[0].faces[1].clone();
+    let opts = Options {
+        tangent_edges: false,
+        ..Options::default()
+    };
+    for (fixture, expected) in [
+        (cuboid([0.; 3], [2., 3., 4.]), (12, 0, 0)),
+        (cylinder(2., 5.), (3, 1, 0)),
+        (capped, (3, 1, 1)),
+        (torus(5., 1.), (2, 2, 0)),
+        (holed_plate(2, 10., 3., 2.), (24, 4, 0)),
+    ] {
+        let (body, _) = fixture.body();
+        let def = prepare_unless_freeform(&body, &opts, &never)
+            .unwrap()
+            .unwrap();
+        let r = &def.report;
+        assert!(r.freeform_faces.is_empty() && r.unsupported_trims.is_empty());
+        assert_eq!((r.edges, r.seam_edges, r.tangent_edges), expected);
+        assert_eq!(track_counts(&body, &opts, &never).unwrap(), Some(expected));
+    }
+}
+
+#[test]
+fn track_counts_skip_freeform_faces_and_unsupported_trims() {
+    let opts = Options::default();
+    let (patch, _) = twisted_patch().body();
+    for freeform in [false, true] {
+        let o = Options { freeform, ..opts };
+        let def = prepare_unless_freeform(&patch, &o, &never).unwrap();
+        assert_eq!(
+            def.map(|d| d.report.freeform_faces),
+            freeform.then(|| vec![0])
+        );
+        assert_eq!(track_counts(&patch, &o, &never).unwrap(), None);
+    }
+
+    // Coincident loops made of distinct edges leave no room for an inside point.
+    // Reusing the same edges would mark them as seams.
+    let mut block = cuboid([0.; 3], [2.; 3]);
+    let shell = &mut block.shells[0];
+    let mut duplicate = shell.faces[5].loops[0].clone();
+    for u in &mut duplicate {
+        let edge = shell.edges[u.edge as usize].clone();
+        u.edge = shell.edges.len() as u32;
+        shell.edges.push(edge);
+    }
+    shell.faces[5].loops.push(duplicate);
+    let (body, _) = block.body();
+    let def = prepare_unless_freeform(&body, &opts, &never)
+        .unwrap()
+        .unwrap();
+    assert!(def.report.freeform_faces.is_empty());
+    assert_eq!(def.report.unsupported_trims.len(), 1);
+    assert_eq!(def.report.unsupported_trims[0].0, 5);
+    assert_eq!(track_counts(&body, &opts, &never).unwrap(), None);
+}
+
+#[test]
+fn track_counts_respect_trim_limits_face_bounds_and_cancellation() {
+    let (mut body, _) = cuboid([0.; 3], [1.; 3]).body();
+    let opts = Options::default();
+    for trim_samples in [1, MAX_TRIM_SAMPLES] {
+        let o = Options {
+            trim_samples,
+            ..opts
+        };
+        assert_eq!(track_counts(&body, &o, &never).unwrap(), Some((12, 0, 0)));
+    }
+    for trim_samples in [0, MAX_TRIM_SAMPLES + 1] {
+        let o = Options {
+            trim_samples,
+            ..opts
+        };
+        assert!(matches!(
+            track_counts(&body, &o, &never),
+            Err(HlrError::Invalid("trim samples"))
+        ));
+    }
+    assert!(matches!(
+        track_counts(&body, &opts, &|| true),
+        Err(HlrError::Cancelled)
+    ));
+    body.faces[0].bound = f64::NAN;
+    assert!(matches!(
+        track_counts(&body, &opts, &never),
+        Err(HlrError::Invalid("face bound"))
+    ));
+}
+
+#[test]
 fn a_body_without_freeform_faces_is_prepared_and_drawn_as_before() {
     let o = Options::default();
     let bodies = [

@@ -144,6 +144,15 @@ pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: 
     Err(REFUSED)
 }
 
+/// Edge, seam and tangent counts for the scene budget, only for bodies
+/// without freeform faces or unsupported trims.
+///
+/// # Errors
+/// As for preparing the body, including cancellation.
+pub fn body_track_counts(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<(usize, usize, usize)>, HlrError> {
+    Err(REFUSED)
+}
+
 /// Apply the clips: no prepared body exists to clip.
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
     match prepared.never {}

@@ -175,6 +175,16 @@ pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: 
     prepare_unless_freeform(body.record(), opts, cancel)
 }
 
+/// Edge, seam and tangent counts for the scene budget, only for bodies
+/// without freeform faces or unsupported trims.
+///
+/// # Errors
+/// As for preparing the body, including cancellation.
+#[track_caller]
+pub fn body_track_counts(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<(usize, usize, usize)>, HlrError> {
+    k::track_counts(body.record(), &kernel_options(opts), cancel).map_err(error)
+}
+
 /// Apply the clips before tracing and resolving coincident hidden lines
 /// ([`solidcore_ops::hlr::clip_silhouettes`]).
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
